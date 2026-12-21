@@ -1,0 +1,6 @@
+# One compiler version here and on GitHub, so a new release of Rust cannot
+# fail a build with lints that were never seen. Raise it on purpose.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

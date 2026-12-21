@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Sanly
+GenericName=Launcher
+Comment=A small, fast launcher
+Exec=sanly
+Icon=sanly
+Terminal=false
+Categories=Utility;
+Keywords=launcher;search;run;
+StartupNotify=false

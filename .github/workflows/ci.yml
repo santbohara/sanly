@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: sanly.exe
+            limit: 1500000
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            binary: sanly
+            limit: 3000000
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add ${{ matrix.target }}
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+      - run: cargo test --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Build the Linux packages
+        if: runner.os == 'Linux'
+        run: bash packaging/linux/package.sh "$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+      - name: Check the size budget
+        run: |
+          size=$(wc -c < "target/${{ matrix.target }}/release/${{ matrix.binary }}")
+          echo "${{ matrix.binary }}: $size bytes (limit ${{ matrix.limit }})"
+          test "$size" -le ${{ matrix.limit }}

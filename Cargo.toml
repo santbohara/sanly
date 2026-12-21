@@ -1,0 +1,102 @@
+[package]
+name = "sanly"
+version = "0.1.0"
+edition = "2024"
+description = "A small, fast launcher for Windows and Linux"
+license-file = "LICENSE"
+publish = false
+
+[dependencies]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", default-features = false, features = ["randr", "xfixes"] }
+tiny-skia = "0.11"
+ab_glyph = "0.2"
+resvg = { version = "0.45", default-features = false }
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-numerics = "0.3"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Drawing is the only hot path, so it is optimised for speed.
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.ab_glyph_rasterizer]
+opt-level = 3
+
+# In both package lists, "target/release" stands for the folder of whatever
+# --target is given. cargo-deb refuses a path that names the target itself.
+[package.metadata.deb]
+maintainer = "Sanly"
+copyright = "All rights reserved."
+section = "utils"
+priority = "optional"
+depends = ""
+# Used to find fonts and to open links; every desktop has them.
+recommends = "fontconfig, xdg-utils"
+extended-description = "A keyboard-first launcher: apps, calculator, unit and date conversion, clipboard history and web search."
+assets = [
+    ["target/release/sanly", "usr/bin/", "755"],
+    ["packaging/linux/sanly.desktop", "usr/share/applications/", "644"],
+    ["assets/icons/sanly-48.png", "usr/share/icons/hicolor/48x48/apps/sanly.png", "644"],
+    ["assets/icons/sanly-128.png", "usr/share/icons/hicolor/128x128/apps/sanly.png", "644"],
+    ["assets/icons/sanly-256.png", "usr/share/icons/hicolor/256x256/apps/sanly.png", "644"],
+    ["assets/logo.svg", "usr/share/icons/hicolor/scalable/apps/sanly.svg", "644"],
+]
+
+[package.metadata.generate-rpm]
+license = "Proprietary"
+recommends = { fontconfig = "*", xdg-utils = "*" }
+assets = [
+    { source = "target/release/sanly", dest = "/usr/bin/sanly", mode = "755" },
+    { source = "packaging/linux/sanly.desktop", dest = "/usr/share/applications/sanly.desktop", mode = "644" },
+    { source = "assets/icons/sanly-48.png", dest = "/usr/share/icons/hicolor/48x48/apps/sanly.png", mode = "644" },
+    { source = "assets/icons/sanly-128.png", dest = "/usr/share/icons/hicolor/128x128/apps/sanly.png", mode = "644" },
+    { source = "assets/icons/sanly-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/sanly.png", mode = "644" },
+    { source = "assets/logo.svg", dest = "/usr/share/icons/hicolor/scalable/apps/sanly.svg", mode = "644" },
+]

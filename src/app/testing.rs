@@ -1,0 +1,88 @@
+//! Stand-ins for the system, used by tests.
+
+use std::path::PathBuf;
+
+use super::model::{AppEntry, Date, Host, Process};
+
+pub struct FakeHost;
+
+impl Host for FakeHost {
+    fn today(&self) -> Date {
+        Date {
+            year: 2026,
+            month: 12,
+            day: 21,
+        }
+    }
+
+    fn unix_time(&self) -> u64 {
+        1_797_800_000
+    }
+
+    fn random(&self, out: &mut [u8]) {
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = (i * 31) as u8;
+        }
+    }
+
+    fn processes(&self) -> Vec<Process> {
+        vec![
+            Process {
+                pid: 10,
+                name: "firefox".into(),
+                memory: 500 << 20,
+            },
+            Process {
+                pid: 11,
+                name: "shell".into(),
+                memory: 5 << 20,
+            },
+        ]
+    }
+
+    fn autostart(&self) -> bool {
+        false
+    }
+
+    fn installed(&self) -> Option<bool> {
+        None
+    }
+
+    fn offers_desktop_shortcut(&self) -> bool {
+        false
+    }
+
+    fn can_elevate(&self) -> bool {
+        false
+    }
+
+    fn has_logo_tap(&self) -> bool {
+        false
+    }
+
+    fn fonts(&self) -> Vec<String> {
+        ["Arial", "Consolas", "Georgia"].map(String::from).to_vec()
+    }
+}
+
+pub fn apps(names: &[&str]) -> Vec<AppEntry> {
+    names
+        .iter()
+        .map(|&name| AppEntry {
+            id: name.into(),
+            name: name.into(),
+            detail: String::new(),
+            keywords: Vec::new(),
+            path: None,
+            icon: None,
+        })
+        .collect()
+}
+
+/// An empty folder for one test.
+pub fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sanly-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
