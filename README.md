@@ -8,6 +8,12 @@ Sanly is written entirely in Rust, with no web view, GUI toolkit or background
 service. It opens at the top or bottom of the screen, with the margin and corner
 radius you choose.
 
+<p align="center"><img src="docs/screenshots/search.png" width="680" alt="Apps matching what was typed, with the launcher at the bottom of the screen"></p>
+
+<p align="center"><img src="docs/screenshots/convert.png" width="680" alt="A unit conversion in the light theme"></p>
+
+<p align="center"><img src="docs/screenshots/settings.png" width="680" alt="Settings, inside the launcher"></p>
+
 ## Install
 
 Download from the releases page.
