@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use super::display::Display;
 use super::model::{AppEntry, Date, Host, Process};
 
 pub struct FakeHost;
@@ -77,6 +78,17 @@ pub fn apps(names: &[&str]) -> Vec<AppEntry> {
             icon: None,
         })
         .collect()
+}
+
+/// Two displays, the first of them the main one.
+pub fn displays() -> Vec<Display> {
+    [("eDP-1", true), ("HDMI-1", false)]
+        .map(|(name, main)| Display {
+            id: name.into(),
+            name: name.into(),
+            main,
+        })
+        .to_vec()
 }
 
 /// An empty folder for one test.

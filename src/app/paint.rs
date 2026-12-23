@@ -637,6 +637,11 @@ fn glyph(canvas: &mut dyn Canvas, which: Glyph, x: f32, y: f32, k: f32, color: C
             frame(canvas, -9.0, -7.5, 18.0, 15.0, 2.5);
             line(canvas, &[(-5.0, 4.0), (5.0, 4.0)]);
         }
+        Glyph::Display => {
+            frame(canvas, -9.0, -8.0, 18.0, 12.0, 2.0);
+            line(canvas, &[(0.0, 4.0), (0.0, 8.0)]);
+            line(canvas, &[(-4.0, 8.0), (4.0, 8.0)]);
+        }
         Glyph::Margin => {
             line(canvas, &[(-8.0, -8.0), (8.0, -8.0)]);
             line(canvas, &[(-8.0, 8.0), (8.0, 8.0)]);

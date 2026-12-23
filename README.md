@@ -95,6 +95,7 @@ you make them.
 | Setting | Values | Default |
 | --- | --- | --- |
 | Position | top, bottom | bottom |
+| Display | follow mouse, main, or one of the connected displays | follow mouse |
 | Margin | 0 to 400, from that edge of the screen | 24 |
 | Corner radius | 0 (square) to 32 | 12 |
 | Theme | system, light, dark | system |
@@ -106,6 +107,11 @@ you make them.
 | Shortcut | the Windows key alone (Windows only), a key with Ctrl, Alt or Super, or an F key | Windows key; Alt+Space on Linux |
 | Start at login | on, off | off |
 | Clipboard history | on, off | off |
+
+A chosen display that is not connected gives way to the main one until it is
+back. On Wayland, following the mouse works on KDE. Other Wayland desktops do not
+tell Sanly where the mouse is, so it may open on the wrong display there: choose
+the main display or a particular one instead.
 
 At the bottom of the screen the search box stays by the edge and results stack
 upward, with the best match next to the box.

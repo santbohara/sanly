@@ -4,6 +4,7 @@ use super::config::{
     Config, FONT_SIZE_MAX, FONT_SIZE_MIN, MARGIN_MAX, OPACITY_MIN, Position, RADIUS_MAX,
     RESULTS_MAX, RESULTS_MIN, ThemeMode,
 };
+use super::display::{Display, DisplayChoice};
 use super::hotkey::Hotkey;
 use super::model::{Action, Glyph, Item, Key, Setting};
 use super::theme::ACCENTS;
@@ -17,6 +18,7 @@ pub struct State<'a> {
     pub hotkey_error: Option<&'a str>,
     pub capturing: bool,
     pub clips: usize,
+    pub displays: &'a [Display],
     pub filter: &'a str,
 }
 
@@ -83,6 +85,23 @@ fn row(state: &State, section: &'static str, setting: Setting) -> Item {
                 .into(),
                 "Change",
             ),
+            Setting::Display => {
+                let (note, value) = match &c.display {
+                    DisplayChoice::Mouse => ("The one the mouse is on", "Follow mouse"),
+                    DisplayChoice::Main => ("Always the main one", "Main"),
+                    DisplayChoice::Only(id) => match state.displays.iter().find(|d| d.id == *id) {
+                        Some(display) => ("Always this one", display.name.as_str()),
+                        None => ("Using the main one until it is back", "Not connected"),
+                    },
+                };
+                (
+                    Glyph::Display,
+                    "Display",
+                    note.into(),
+                    value.into(),
+                    "Change",
+                )
+            }
             Setting::Margin => (
                 Glyph::Margin,
                 "Margin",
@@ -221,8 +240,11 @@ pub fn rows(state: &State) -> Vec<Item> {
         if state.desktop_shortcut {
             list.push((title, DesktopShortcut));
         }
+        list.push((title, Position));
+        if state.displays.len() > 1 {
+            list.push((title, Display));
+        }
         list.extend([
-            (title, Position),
             (title, Margin),
             (title, Radius),
             (title, Theme),
@@ -231,7 +253,8 @@ pub fn rows(state: &State) -> Vec<Item> {
     } else {
         list.extend(
             [
-                Position, Margin, Radius, Theme, Accent, Opacity, Font, FontSize, MaxResults,
+                Position, Display, Margin, Radius, Theme, Accent, Opacity, Font, FontSize,
+                MaxResults,
             ]
             .map(|s| ("Window", s)),
         );
