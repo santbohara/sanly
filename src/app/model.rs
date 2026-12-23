@@ -140,6 +140,7 @@ pub enum Glyph {
     Keyboard,
     Close,
     Position,
+    Display,
     Margin,
     Corner,
     Contrast,
@@ -171,6 +172,7 @@ pub enum Setting {
     Hotkey,
     DesktopShortcut,
     Position,
+    Display,
     Margin,
     Radius,
     Theme,
@@ -312,6 +314,8 @@ pub enum Effect {
     Uninstall,
     DesktopShortcut,
     OpenConfig,
+    /// Another display was chosen; move there.
+    ChangeDisplay,
     /// Position, margin, corners or theme changed.
     Restyle,
 }

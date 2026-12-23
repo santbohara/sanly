@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use super::display::DisplayChoice;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Position {
     Top,
@@ -27,6 +29,7 @@ pub const FONT_SIZE_MAX: u32 = 18;
 pub struct Config {
     pub hotkey: String,
     pub position: Position,
+    pub display: DisplayChoice,
     pub margin: u32,
     pub corner_radius: u32,
     pub theme: ThemeMode,
@@ -52,6 +55,7 @@ impl Default for Config {
             // Windows can give Sanly the key that would open Start.
             hotkey: if cfg!(windows) { "Win" } else { "Alt+Space" }.into(),
             position: Position::Bottom,
+            display: DisplayChoice::Mouse,
             margin: 24,
             corner_radius: 12,
             theme: ThemeMode::System,
@@ -125,6 +129,7 @@ impl Config {
                     "bottom" => c.position = Position::Bottom,
                     _ => {}
                 },
+                "display" => c.display = DisplayChoice::parse(&value),
                 "margin" => c.margin = number.map_or(c.margin, |n| n.min(MARGIN_MAX)),
                 "corner_radius" => {
                     c.corner_radius = number.map_or(c.corner_radius, |n| n.min(RADIUS_MAX))
@@ -163,7 +168,7 @@ impl Config {
         c
     }
 
-    fn entries(&self) -> [(&'static str, String); 14] {
+    fn entries(&self) -> [(&'static str, String); 15] {
         let position = match self.position {
             Position::Top => "top",
             Position::Bottom => "bottom",
@@ -177,6 +182,7 @@ impl Config {
         [
             ("hotkey", quoted(&self.hotkey)),
             ("position", quoted(position)),
+            ("display", quoted(self.display.text())),
             ("margin", self.margin.to_string()),
             ("corner_radius", self.corner_radius.to_string()),
             ("theme", quoted(theme)),
@@ -196,7 +202,7 @@ impl Config {
     /// unknown lines stay as they are.
     pub fn merged_into(&self, text: &str) -> String {
         let entries = self.entries();
-        let mut written = [false; 14];
+        let mut written = [false; 15];
         let mut out = String::new();
         if text.trim().is_empty() {
             out.push_str(
@@ -295,6 +301,18 @@ mod tests {
         assert!(saved.starts_with("# mine\n"));
         assert!(saved.contains("bang.rs = "));
         assert_eq!(Config::parse(&saved), config);
+    }
+
+    #[test]
+    fn the_display_is_saved() {
+        assert_eq!(Config::parse("").display, DisplayChoice::Mouse);
+        // Windows names displays like this.
+        let id = r"\\?\DISPLAY#GSM5B08#5&2f8a&0&UID4353#{e6f07b5f}";
+        let config = Config {
+            display: DisplayChoice::Only(id.into()),
+            ..Config::default()
+        };
+        assert_eq!(Config::parse(&config.merged_into("")), config);
     }
 
     #[test]

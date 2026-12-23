@@ -8,9 +8,10 @@ mod system;
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::fs::{File, TryLockError};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 use resvg::tiny_skia::Pixmap;
 use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::protocol::Event;
-use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask};
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
@@ -30,6 +31,8 @@ use self::keyboard::Keymap;
 use self::system::{Appearance, LinuxHost};
 use crate::Command;
 use crate::app::config::ThemeMode;
+use crate::app::display::{Display, DisplayChoice};
+use crate::app::focus::{self, SETTLE, Verdict};
 use crate::app::hotkey::Hotkey;
 use crate::app::launcher::Launcher;
 use crate::app::layout::{Layout, WIDTH};
@@ -38,8 +41,6 @@ use crate::app::{paint, theme};
 
 /// The app list is read again on opening after this long.
 const RESCAN_AFTER: Duration = Duration::from_secs(30);
-/// Window managers may move the focus about while a window appears.
-const SETTLE: Duration = Duration::from_millis(400);
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
@@ -75,6 +76,8 @@ enum Message {
     Command(Command),
     Apps(Vec<AppEntry>),
     Appearance(Appearance),
+    /// `SETTLE` has passed since the focus was asked for, in this appearance.
+    Settled(u32),
 }
 
 /// Hands a message to the main thread and wakes it from waiting on X.
@@ -98,7 +101,7 @@ impl Waker {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Area {
     x: i32,
     y: i32,
@@ -108,6 +111,7 @@ struct Area {
 
 struct App {
     conn: Arc<RustConnection>,
+    waker: Waker,
     root: Window,
     window: Window,
     gc: Gcontext,
@@ -125,9 +129,12 @@ struct App {
     /// The icon size, in device pixels, the apps were last read at.
     icon_size: u32,
     visible: bool,
-    focused: bool,
-    shown: Instant,
+    focus: focus::Watch,
+    /// Counts the times shown, to tell a late timer from a current one.
+    shown: u32,
     dirty: bool,
+    /// The display it is on, and the usable part of it.
+    display: String,
     area: Area,
     scale: f32,
     geometry: Area,
@@ -172,6 +179,38 @@ fn listen(listener: UnixListener, waker: Waker) {
     });
 }
 
+/// Makes this the only copy running, for as long as the returned file is open.
+/// `None` when another copy is, which has then been given `command`.
+fn only_copy(
+    socket: &Path,
+    command: Command,
+    background: bool,
+) -> Result<Option<File>, Box<dyn Error>> {
+    // The lock tells a copy that is still starting, and does not listen yet,
+    // from a socket left behind by one that is gone.
+    let lock = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(socket.with_extension("lock"))?;
+    for _ in 0..75 {
+        if let Ok(mut running) = UnixStream::connect(socket) {
+            // Starting in the background again changes nothing.
+            if !background {
+                running.write_all(word(command).as_bytes())?;
+            }
+            return Ok(None);
+        }
+        match lock.try_lock() {
+            Ok(()) => return Ok(Some(lock)),
+            Err(TryLockError::WouldBlock) if background => return Ok(None),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(40)),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    Err("another copy is starting but does not answer".into())
+}
+
 fn read_keymap(conn: &RustConnection) -> Result<Keymap, Box<dyn Error>> {
     let setup = conn.setup();
     let (min, max) = (setup.min_keycode, setup.max_keycode);
@@ -185,13 +224,10 @@ fn read_keymap(conn: &RustConnection) -> Result<Keymap, Box<dyn Error>> {
 
 pub fn run(command: Command, background: bool) -> Result<(), Box<dyn Error>> {
     let socket = socket_path();
-    if let Ok(mut running) = UnixStream::connect(&socket) {
-        // Starting in the background again changes nothing.
-        if !background {
-            running.write_all(word(command).as_bytes())?;
-        }
+    // Held until the end of this function, which is the end of the launcher.
+    let Some(_lock) = only_copy(&socket, command, background)? else {
         return Ok(());
-    }
+    };
     if command == Command::Quit {
         return Ok(());
     }
@@ -315,6 +351,9 @@ pub fn run(command: Command, background: bool) -> Result<(), Box<dyn Error>> {
         )?;
     }
 
+    // Without RandR the screen counts as one display that never changes.
+    let _ = conn.randr_select_input(root, NotifyMask::SCREEN_CHANGE);
+
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)?;
     let (messages, inbox): (Sender<Message>, Receiver<Message>) = channel();
@@ -346,6 +385,7 @@ pub fn run(command: Command, background: bool) -> Result<(), Box<dyn Error>> {
             accent: theme::BRAND,
         },
         conn,
+        waker,
         root,
         window,
         gc,
@@ -358,9 +398,10 @@ pub fn run(command: Command, background: bool) -> Result<(), Box<dyn Error>> {
         scanned: Instant::now(),
         icon_size: 0,
         visible: false,
-        focused: false,
-        shown: Instant::now(),
+        focus: focus::Watch::default(),
+        shown: 0,
         dirty: false,
+        display: String::new(),
         area: screen_area,
         scale: 1.0,
         geometry: screen_area,
@@ -459,13 +500,8 @@ impl App {
         Some(reply.value32()?.collect())
     }
 
-    /// The usable part of the monitor under the pointer.
-    fn pointer_area(&self) -> Area {
-        let pointer = self
-            .conn
-            .query_pointer(self.root)
-            .ok()
-            .and_then(|c| c.reply().ok());
+    /// The connected displays and where they are.
+    fn displays(&self) -> Vec<(Display, Area)> {
         let monitors = self
             .conn
             .randr_get_monitors(self.root, true)
@@ -473,25 +509,77 @@ impl App {
             .and_then(|c| c.reply().ok())
             .map(|r| r.monitors)
             .unwrap_or_default();
-        let under = pointer.and_then(|p| {
-            let (x, y) = (i32::from(p.root_x), i32::from(p.root_y));
-            monitors.iter().find(|m| {
-                let (left, top) = (i32::from(m.x), i32::from(m.y));
-                x >= left
-                    && x < left + i32::from(m.width)
-                    && y >= top
-                    && y < top + i32::from(m.height)
+        monitors
+            .iter()
+            .map(|m| {
+                let name = self
+                    .conn
+                    .get_atom_name(m.name)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| String::from_utf8_lossy(&r.name).into_owned())
+                    .unwrap_or_default();
+                let display = Display {
+                    id: name.clone(),
+                    name,
+                    main: m.primary,
+                };
+                let area = Area {
+                    x: i32::from(m.x),
+                    y: i32::from(m.y),
+                    w: i32::from(m.width),
+                    h: i32::from(m.height),
+                };
+                (display, area)
             })
-        });
-        let monitor = under
-            .or_else(|| monitors.iter().find(|m| m.primary))
-            .or_else(|| monitors.first())
-            .map_or(self.screen, |m| Area {
-                x: i32::from(m.x),
-                y: i32::from(m.y),
-                w: i32::from(m.width),
-                h: i32::from(m.height),
-            });
+            .collect()
+    }
+
+    /// The index of the display the pointer is on.
+    fn pointer_display(&self, displays: &[(Display, Area)]) -> Option<usize> {
+        if displays.len() > 1
+            && let Some(name) = system::kwin_display()
+            && let Some(at) = displays.iter().position(|(d, _)| d.id == name)
+        {
+            return Some(at);
+        }
+        let pointer = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
+        let (x, y) = (i32::from(pointer.root_x), i32::from(pointer.root_y));
+        displays
+            .iter()
+            .position(|(_, a)| x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h)
+    }
+
+    /// Settles on a display. Once open, the launcher follows its setting and
+    /// what is connected, but no longer the pointer.
+    fn choose_display(&mut self, opening: bool) {
+        self.scale = self.read_scale();
+        let displays = self.displays();
+        self.launcher
+            .set_displays(displays.iter().map(|(d, _)| d.clone()).collect());
+        let pointer = if !opening {
+            displays.iter().position(|(d, _)| d.id == self.display)
+        } else if self.launcher.config.display == DisplayChoice::Mouse {
+            self.pointer_display(&displays)
+        } else {
+            None
+        };
+        let monitor = match self.launcher.display(pointer) {
+            Some(at) => {
+                self.display = displays[at].0.id.clone();
+                displays[at].1
+            }
+            None => self.screen,
+        };
+        self.area = self.usable(monitor);
+        // The window manager may have moved the window, so place it afresh.
+        self.geometry = Area::default();
+        self.fit_height();
+        self.dirty = true;
+    }
+
+    /// `monitor` without the parts panels keep.
+    fn usable(&self, monitor: Area) -> Area {
         // Panels and docks reserve space outside the work area.
         let desktop = self
             .cardinals(self.atoms._NET_CURRENT_DESKTOP)
@@ -530,16 +618,15 @@ impl App {
     }
 
     fn show(&mut self) -> Result<(), Box<dyn Error>> {
-        self.scale = self.read_scale();
-        self.area = self.pointer_area();
-        self.fit_height();
+        // This reads the settings again, which name the display.
         self.launcher.show();
+        self.choose_display(true);
         if self.scanned.elapsed() > RESCAN_AFTER {
             self.request_scan();
         }
         self.visible = true;
-        self.focused = false;
-        self.shown = Instant::now();
+        self.focus = focus::Watch::default();
+        self.shown = self.shown.wrapping_add(1);
         // The window manager forgets these while the window is hidden.
         let atoms = self.atoms;
         self.conn.change_property32(
@@ -560,19 +647,21 @@ impl App {
             AtomEnum::CARDINAL,
             &[u32::MAX],
         )?;
-        self.geometry = Area {
-            x: 0,
-            y: 0,
-            w: 0,
-            h: 0,
-        };
         self.draw()?;
         self.conn.map_window(self.window)?;
         self.place(self.geometry)?;
+        self.activate()?;
+        self.check_focus_later();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Asks the window manager for the keyboard.
+    fn activate(&self) -> Result<(), Box<dyn Error>> {
         let request = ClientMessageEvent::new(
             32,
             self.window,
-            atoms._NET_ACTIVE_WINDOW,
+            self.atoms._NET_ACTIVE_WINDOW,
             [2, self.time, 0, 0, 0],
         );
         self.conn.send_event(
@@ -581,14 +670,44 @@ impl App {
             EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
             request,
         )?;
-        self.dirty = true;
+        Ok(())
+    }
+
+    fn check_focus_later(&self) {
+        let (waker, shown) = (self.waker.clone(), self.shown);
+        std::thread::spawn(move || {
+            std::thread::sleep(SETTLE);
+            waker.send(Message::Settled(shown));
+        });
+    }
+
+    /// Whether the keyboard is the launcher's. A grab, such as a pressed
+    /// shortcut, sends focus events but does not change this.
+    fn has_focus(&self) -> bool {
+        self.conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.focus == self.window)
+    }
+
+    fn follow_focus(&mut self, verdict: Verdict) -> Result<(), Box<dyn Error>> {
+        match verdict {
+            Verdict::Stay => {}
+            Verdict::Ask => {
+                self.activate()?;
+                self.conn
+                    .set_input_focus(InputFocus::PARENT, self.window, CURRENT_TIME)?;
+                self.check_focus_later();
+            }
+            Verdict::Close => self.hide()?,
+        }
         Ok(())
     }
 
     fn hide(&mut self) -> Result<(), Box<dyn Error>> {
         if self.visible {
             self.visible = false;
-            self.focused = false;
             self.layout = None;
             self.conn.unmap_window(self.window)?;
             if self.launcher.capturing() {
@@ -907,6 +1026,7 @@ impl App {
                 Effect::OpenConfig => {
                     system::open(&system::config_dir().join("config.toml").to_string_lossy());
                 }
+                Effect::ChangeDisplay => self.choose_display(false),
                 // Linux packages install and remove Sanly themselves, the
                 // history ignores copies while it is off, and drawing follows.
                 Effect::Install
@@ -984,25 +1104,22 @@ impl App {
                 self.conn
                     .set_input_focus(InputFocus::PARENT, self.window, CURRENT_TIME)?;
             }
-            Event::FocusIn(_) => self.focused = true,
-            Event::FocusOut(e) => {
-                // A grabbed shortcut or the pointer is not the focus leaving.
-                let passing = matches!(e.mode, NotifyMode::GRAB | NotifyMode::UNGRAB)
-                    || matches!(e.detail, NotifyDetail::POINTER | NotifyDetail::INFERIOR);
-                if self.visible && self.focused && !passing {
-                    // While the window appears, some window managers move the
-                    // focus about. Taking it back would only fight them.
-                    if self.shown.elapsed() < SETTLE {
-                        self.focused = false;
-                    } else {
-                        self.hide()?;
-                    }
-                }
+            Event::FocusIn(_) | Event::FocusOut(_) if self.visible => {
+                let ours = self.has_focus();
+                let verdict = self.focus.moved(ours);
+                self.follow_focus(verdict)?;
             }
             Event::ClientMessage(e) if e.type_ == self.atoms._SANLY_WAKE => {
                 while let Ok(message) = inbox.try_recv() {
                     match message {
                         Message::Command(command) => self.command(command)?,
+                        Message::Settled(shown) => {
+                            if self.visible && shown == self.shown {
+                                let ours = self.has_focus();
+                                let verdict = self.focus.check(ours);
+                                self.follow_focus(verdict)?;
+                            }
+                        }
                         Message::Appearance(appearance) => {
                             self.dirty |= appearance != self.appearance;
                             self.appearance = appearance;
@@ -1025,6 +1142,13 @@ impl App {
                     && e.data.as_data32()[0] == self.atoms.WM_DELETE_WINDOW =>
             {
                 self.hide()?;
+            }
+            Event::RandrScreenChangeNotify(e) => {
+                self.screen.w = i32::from(e.width);
+                self.screen.h = i32::from(e.height);
+                if self.visible {
+                    self.choose_display(false);
+                }
             }
             Event::MappingNotify(_) => {
                 self.keymap = read_keymap(&self.conn)?;

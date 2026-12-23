@@ -27,6 +27,31 @@ pub fn wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
+/// The display KWin has the pointer on. Under Wayland the X server only knows
+/// where the pointer was when it last crossed an X11 window.
+pub fn kwin_display() -> Option<String> {
+    let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_uppercase().contains("KDE"));
+    if !kde || !wayland() {
+        return None;
+    }
+    let service = "org.kde.KWin";
+    let reply = output(
+        "busctl",
+        &[
+            "--user",
+            "--timeout=1",
+            "call",
+            service,
+            "/KWin",
+            service,
+            "activeOutputName",
+        ],
+    )?;
+    // Such as: s "eDP-1"
+    let name = reply.strip_prefix("s \"")?.strip_suffix('"')?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 fn gnome() -> bool {
     std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_uppercase().contains("GNOME"))
 }

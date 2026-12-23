@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.1
+
+- Choose the display Sanly opens on: the one with the mouse, the main one, or a particular one. Type `sanly settings` and look for Display.
+- A chosen display that is unplugged gives way to the main one until it is back.
+- Fixed Sanly staying open when another window was clicked just after it appeared, or when it was never given the keyboard.
+- Fixed Sanly opening on the wrong display on KDE with Wayland.
+- Fixed a second copy starting on Linux when the shortcut was pressed while Sanly was still starting, which left a launcher on screen that no shortcut could close.
+- While open, Sanly stays on its display instead of moving when system settings change.
+
+On Wayland desktops other than KDE, following the mouse may pick the wrong display. Choose the main display or a particular one there.
+
+The Windows build is not code-signed, so SmartScreen may warn on first run. Check downloads against `SHA256SUMS.txt`.
+
 ## 0.1.0
 
 The first release.

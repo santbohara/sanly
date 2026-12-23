@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use super::config::{Config, Position, Store};
+use super::display::Display;
 use super::editor::Editor;
 use super::history::History;
 use super::hotkey::Hotkey;
@@ -59,6 +60,8 @@ pub struct Launcher {
     processes: Option<Vec<Process>>,
     autostart: bool,
     installed: Option<bool>,
+    /// The connected displays, as the platform last listed them.
+    displays: Vec<Display>,
     /// Why the shortcut could not be registered.
     pub hotkey_error: Option<String>,
     /// The tallest the window may be on this screen.
@@ -88,6 +91,7 @@ impl Launcher {
             processes: None,
             autostart,
             installed,
+            displays: Vec::new(),
             hotkey_error: None,
             max_height: 2000.0,
         }
@@ -127,6 +131,21 @@ impl Launcher {
         if matches!(self.mode, Mode::Settings { .. }) {
             self.rebuild();
         }
+    }
+
+    pub fn set_displays(&mut self, displays: Vec<Display>) {
+        if displays == self.displays {
+            return;
+        }
+        self.displays = displays;
+        if matches!(self.mode, Mode::Settings { .. }) {
+            self.rebuild();
+        }
+    }
+
+    /// The index, in the displays last set, of the one to be on.
+    pub fn display(&self, pointer: Option<usize>) -> Option<usize> {
+        self.config.display.pick(&self.displays, pointer)
     }
 
     pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
@@ -300,6 +319,7 @@ impl Launcher {
                     hotkey_error: self.hotkey_error.as_deref(),
                     capturing: matches!(self.mode, Mode::Capture { .. }),
                     clips: self.clips.len(),
+                    displays: &self.displays,
                     filter: &query,
                 });
             }
@@ -648,6 +668,10 @@ impl Launcher {
                 }
                 vec![Effect::WatchClipboard(self.config.clipboard_history)]
             }
+            Setting::Display => {
+                self.config.display = self.config.display.step(&self.displays, by);
+                vec![Effect::ChangeDisplay]
+            }
             _ if settings::change(&mut self.config, setting, by, large, wrap) => {
                 vec![Effect::Restyle]
             }
@@ -850,7 +874,7 @@ impl Launcher {
 mod tests {
     use super::*;
     use crate::app::model::Key;
-    use crate::app::testing::{FakeHost, apps, temp_dir};
+    use crate::app::testing::{FakeHost, apps, displays, temp_dir};
 
     const NONE: Mods = Mods {
         ctrl: false,
@@ -1011,6 +1035,30 @@ mod tests {
         assert_eq!(l.config.corner_radius, 0);
         l.show();
         assert_eq!(l.config.corner_radius, 0);
+    }
+
+    #[test]
+    fn a_display_is_chosen_and_kept_while_it_is_away() {
+        let mut l = launcher("display", true);
+        l.set_displays(displays());
+        assert_eq!(l.display(Some(1)), Some(1));
+        l.type_text("sanly settings");
+        l.key(Key::Enter, NONE);
+        l.type_text("display");
+        assert_eq!(l.items[0].value, "Follow mouse");
+        for value in ["Main", "eDP-1", "HDMI-1"] {
+            assert_eq!(l.key(Key::Right, NONE), [Effect::ChangeDisplay]);
+            assert_eq!(l.items[0].value, value);
+        }
+        assert_eq!(l.display(Some(0)), Some(1));
+
+        // Unplugged, then back.
+        l.set_displays(displays()[..1].to_vec());
+        assert_eq!(l.items[0].value, "Not connected");
+        assert_eq!(l.display(None), Some(0));
+        l.set_displays(displays());
+        l.show();
+        assert_eq!(l.display(Some(0)), Some(1));
     }
 
     #[test]

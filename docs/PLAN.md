@@ -54,6 +54,7 @@ act the same.
 | Setting | Values | Default |
 | --- | --- | --- |
 | `position` | `top` or `bottom` | `bottom` |
+| `display` | `mouse`, `main` or the id of one display | `mouse` |
 | `margin` | 0 to 400, distance from that screen edge | 24 |
 | `corner_radius` | 0 (square) to 32 | 12 |
 
@@ -130,4 +131,4 @@ can be added later.
 | End a process | `kill chrome` | Asks for a second Enter |
 | Developer tools | `uuid`, `pw 20`, `base64 text`, `epoch` | Result is copied on Enter |
 
-Possible later: pinned favourites, snippets, emoji search, choice of screen.
+Possible later: pinned favourites, snippets, emoji search.

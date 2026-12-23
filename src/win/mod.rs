@@ -31,6 +31,8 @@ use self::system::WindowsHost;
 use self::winkey::WinKey;
 use crate::Command;
 use crate::app::config::ThemeMode;
+use crate::app::display::Display;
+use crate::app::focus::{self, SETTLE, Verdict};
 use crate::app::hotkey::Hotkey;
 use crate::app::launcher::Launcher;
 use crate::app::layout::Layout;
@@ -40,6 +42,7 @@ use crate::app::theme;
 const CLASS: PCWSTR = w!("SanlyWindow");
 const HOTKEY_ID: i32 = 1;
 const TRAY_ID: u32 = 1;
+const FOCUS_TIMER: usize = 1;
 const WM_SANLY_COMMAND: u32 = WM_APP + 1;
 const WM_SANLY_APPS: u32 = WM_APP + 2;
 const WM_SANLY_TRAY: u32 = WM_APP + 3;
@@ -61,8 +64,11 @@ struct App {
     launcher: Launcher,
     renderer: Renderer,
     visible: bool,
+    focus: focus::Watch,
     scale: f32,
-    /// The screen area free of the taskbar, on the pointer's monitor.
+    /// The display it is on.
+    display: String,
+    /// The area of that display free of the taskbar.
     work: RECT,
     layout: Option<Layout>,
     /// Where the pointer last was, to tell a real movement from a window
@@ -151,6 +157,72 @@ fn held(key: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(i32::from(key.0)) < 0 }
 }
 
+unsafe extern "system" fn add_monitor(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    list: LPARAM,
+) -> windows::core::BOOL {
+    // SAFETY: `displays` passes a list that outlives the enumeration.
+    unsafe { (*(list.0 as *mut Vec<HMONITOR>)).push(monitor) };
+    true.into()
+}
+
+/// The text of a fixed-size, terminated buffer.
+fn text_of(buffer: &[u16]) -> String {
+    let end = buffer.iter().position(|&c| c == 0);
+    String::from_utf16_lossy(&buffer[..end.unwrap_or(buffer.len())])
+}
+
+/// The connected displays, with the area of each that the taskbar leaves.
+fn displays() -> Vec<(Display, HMONITOR, RECT)> {
+    let mut monitors: Vec<HMONITOR> = Vec::new();
+    // SAFETY: the list outlives the call, which ends before it is read.
+    unsafe {
+        let list = LPARAM(&raw mut monitors as isize);
+        let _ = EnumDisplayMonitors(None, None, Some(add_monitor), list);
+    }
+    monitors
+        .into_iter()
+        .filter_map(|monitor| {
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            // SAFETY: the stated size tells Windows this is the longer form.
+            let known = unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) };
+            if !known.as_bool() {
+                return None;
+            }
+            let mut device = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: the name is terminated and `device` states its size.
+            let named = unsafe {
+                let adapter = PCWSTR(info.szDevice.as_ptr());
+                EnumDisplayDevicesW(adapter, 0, &mut device, EDD_GET_DEVICE_INTERFACE_NAME)
+            };
+            // Such as \\.\DISPLAY2, which can change; the monitor's own id,
+            // which names its model and connector, does not.
+            let adapter = text_of(&info.szDevice);
+            let own = text_of(&device.DeviceID);
+            let id = if named.as_bool() && !own.is_empty() {
+                own
+            } else {
+                adapter.clone()
+            };
+            let number = adapter.trim_start_matches(|c: char| !c.is_ascii_digit());
+            let area = info.monitorInfo.rcMonitor;
+            let (width, height) = (area.right - area.left, area.bottom - area.top);
+            let display = Display {
+                id,
+                name: format!("{number}: {width} × {height}"),
+                main: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+            };
+            Some((display, monitor, info.monitorInfo.rcWork))
+        })
+        .collect()
+}
+
 impl App {
     fn icon_pixels(&self) -> u32 {
         (self.launcher.metrics().icon * self.scale).round() as u32
@@ -162,24 +234,35 @@ impl App {
         let _ = self.scan.send(self.icon_size);
     }
 
-    /// Finds the monitor under the pointer and its scale.
-    fn find_screen(&mut self) {
-        // SAFETY: every out pointer is to a live local.
-        unsafe {
-            let mut cursor = POINT::default();
-            let _ = GetCursorPos(&mut cursor);
-            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
+    /// Settles on a display and takes its scale. Once open, the launcher
+    /// follows its setting and what is connected, but no longer the pointer.
+    fn choose_display(&mut self, opening: bool) {
+        let displays = displays();
+        self.launcher
+            .set_displays(displays.iter().map(|(d, ..)| d.clone()).collect());
+        let pointer = if opening {
+            // SAFETY: the out pointer is to a live local.
+            let under = unsafe {
+                let mut cursor = POINT::default();
+                let _ = GetCursorPos(&mut cursor);
+                MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
             };
-            if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                self.work = info.rcWork;
-            }
-            let (mut x, mut y) = (96, 96);
-            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
-            self.scale = x as f32 / 96.0;
+            displays.iter().position(|(_, m, _)| *m == under)
+        } else {
+            displays.iter().position(|(d, ..)| d.id == self.display)
+        };
+        let Some(at) = self.launcher.display(pointer) else {
+            return;
+        };
+        let (display, monitor, work) = &displays[at];
+        self.display = display.id.clone();
+        self.work = *work;
+        let (mut x, mut y) = (96, 96);
+        // SAFETY: both out pointers are to live locals.
+        unsafe {
+            let _ = GetDpiForMonitor(*monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
         }
+        self.scale = x as f32 / 96.0;
     }
 
     fn draw(&mut self) {
@@ -218,8 +301,9 @@ impl App {
     }
 
     fn show(&mut self) {
-        self.find_screen();
+        // This reads the settings again, which name the display.
         self.launcher.show();
+        self.choose_display(true);
         self.reveal();
     }
 
@@ -234,9 +318,30 @@ impl App {
         // SAFETY: our own window.
         unsafe {
             let _ = ShowWindow(self.window, SW_SHOW);
+        }
+        self.focus = focus::Watch::default();
+        self.take_focus();
+    }
+
+    /// Asks for the keyboard. Windows may refuse, and does not say when the
+    /// focus of a window that never had it goes elsewhere, so look again later.
+    fn take_focus(&self) {
+        // SAFETY: our own window and timer.
+        unsafe {
             let _ = SetForegroundWindow(self.window);
             let _ = SetFocus(Some(self.window));
+            SetTimer(
+                Some(self.window),
+                FOCUS_TIMER,
+                SETTLE.as_millis() as u32,
+                None,
+            );
         }
+    }
+
+    fn has_focus(&self) -> bool {
+        // SAFETY: takes nothing.
+        unsafe { GetForegroundWindow() == self.window }
     }
 
     fn hide(&mut self) {
@@ -248,6 +353,7 @@ impl App {
         self.layout = None;
         // SAFETY: our own window.
         unsafe {
+            let _ = KillTimer(Some(self.window), FOCUS_TIMER);
             let _ = ShowWindow(self.window, SW_HIDE);
         }
         self.renderer.release();
@@ -371,6 +477,7 @@ impl App {
                     let path = system::config_dir().join("config.toml");
                     system::open(&path.to_string_lossy());
                 }
+                Effect::ChangeDisplay => self.choose_display(false),
                 Effect::DesktopShortcut | Effect::Restyle => {}
             }
         }
@@ -426,8 +533,8 @@ impl App {
             match chosen.0 as usize {
                 MENU_SHOW => self.show(),
                 MENU_SETTINGS => {
-                    self.find_screen();
                     self.launcher.open_settings();
+                    self.choose_display(true);
                     self.reveal();
                 }
                 MENU_QUIT => self.quit(),
@@ -473,7 +580,23 @@ impl App {
                 WM_RBUTTONUP => self.tray_menu(),
                 _ => {}
             },
+            // By now the focus may have come back.
+            WM_SANLY_BLUR if self.has_focus() => {}
             WM_SANLY_BLUR => self.hide(),
+            WM_TIMER if wparam.0 == FOCUS_TIMER => {
+                // SAFETY: our own window and timer.
+                unsafe {
+                    let _ = KillTimer(Some(self.window), FOCUS_TIMER);
+                }
+                if self.visible {
+                    let ours = self.has_focus();
+                    match self.focus.check(ours) {
+                        Verdict::Stay => {}
+                        Verdict::Ask => self.take_focus(),
+                        Verdict::Close => self.hide(),
+                    }
+                }
+            }
             WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => self.hide(),
             // Keys still queued after the launcher hid, such as a repeating
             // Enter, are not meant for it.
@@ -556,7 +679,7 @@ impl App {
             }
             WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
                 if self.visible {
-                    self.find_screen();
+                    self.choose_display(false);
                     self.draw();
                 }
                 return None;
@@ -722,7 +845,9 @@ pub fn run(command: Command, background: bool) -> Result<(), Box<dyn Error>> {
         launcher,
         renderer: Renderer::new()?,
         visible: false,
+        focus: focus::Watch::default(),
         scale: 1.0,
+        display: String::new(),
         work: RECT::default(),
         layout: None,
         pointer: None,
@@ -744,7 +869,7 @@ pub fn run(command: Command, background: bool) -> Result<(), Box<dyn Error>> {
     add_tray_icon(window);
     {
         let mut app = state.borrow_mut();
-        app.find_screen();
+        app.choose_display(true);
         app.request_scan();
         app.register_hotkey();
         app.watch_clipboard(listen);
