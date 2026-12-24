@@ -8,6 +8,11 @@ pub struct Editor {
     anchor: usize,
 }
 
+/// Words end at spaces, and at the folders of a path.
+fn ends_word(c: char) -> bool {
+    matches!(c, ' ' | '/' | '\\')
+}
+
 impl Editor {
     pub fn text(&self) -> String {
         self.text.iter().collect()
@@ -64,10 +69,10 @@ impl Editor {
 
     fn word_left(&self) -> usize {
         let mut i = self.caret;
-        while i > 0 && self.text[i - 1] == ' ' {
+        while i > 0 && ends_word(self.text[i - 1]) {
             i -= 1;
         }
-        while i > 0 && self.text[i - 1] != ' ' {
+        while i > 0 && !ends_word(self.text[i - 1]) {
             i -= 1;
         }
         i
@@ -75,10 +80,10 @@ impl Editor {
 
     fn word_right(&self) -> usize {
         let mut i = self.caret;
-        while i < self.text.len() && self.text[i] != ' ' {
+        while i < self.text.len() && !ends_word(self.text[i]) {
             i += 1;
         }
-        while i < self.text.len() && self.text[i] == ' ' {
+        while i < self.text.len() && ends_word(self.text[i]) {
             i += 1;
         }
         i
@@ -174,5 +179,15 @@ mod tests {
         editor.backspace(false);
         editor.delete(true);
         assert!(editor.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_word_goes_up_one_folder() {
+        let mut editor = Editor::default();
+        editor.insert("~/Documents/notes");
+        editor.backspace(true);
+        assert_eq!(editor.text(), "~/Documents/");
+        editor.backspace(true);
+        assert_eq!(editor.text(), "~/");
     }
 }

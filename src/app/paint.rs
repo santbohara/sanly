@@ -118,7 +118,7 @@ const ARROW_W: f32 = 10.0;
 const HINT_GAP: f32 = 14.0;
 
 /// What the keys do: arrow keys drawn, then words.
-type Hints = &'static [(&'static [(f32, f32)], &'static str)];
+type Hints<'a> = &'a [(&'static [(f32, f32)], &'static str)];
 
 fn hints_width(canvas: &mut dyn Canvas, hints: Hints) -> f32 {
     hints
@@ -182,21 +182,22 @@ fn draw_input(
         text_x += w + 26.0;
     }
 
-    let hints: Hints = if launcher.choosing_font() {
-        &[(UP_DOWN, "move"), (&[], "Esc back")]
-    } else if launcher.in_settings() {
-        &[(UP_DOWN, "move"), (LEFT_RIGHT, "change"), (&[], "Esc back")]
-    } else if !launcher.items.is_empty() {
-        &[(UP_DOWN, "move"), (&[], "Esc close")]
+    let mut hints = vec![(UP_DOWN, "move")];
+    if launcher.in_settings() && !launcher.choosing_font() {
+        hints.push((LEFT_RIGHT, "change"));
+    }
+    let escape = if launcher.has_back() {
+        "Esc back"
     } else {
-        &[]
+        "Esc close"
     };
+    hints.push((&[], escape));
     let mut text_right = WIDTH - 20.0;
-    if !hints.is_empty() {
-        let w = hints_width(canvas, hints);
+    if launcher.in_settings() || !launcher.items.is_empty() {
+        let w = hints_width(canvas, &hints);
         // The query keeps most of the box; hints give way when it is narrow.
         if text_right - text_x - w > 260.0 {
-            draw_hints(canvas, hints, text_right - w, y, h, p.subtext);
+            draw_hints(canvas, &hints, text_right - w, y, h, p.subtext);
             text_right -= w + 16.0;
         }
     }
@@ -209,7 +210,7 @@ fn draw_input(
             canvas,
             launcher.placeholder(),
             Font::Query,
-            Rect::new(text_x + 3.0, y, box_w, h),
+            Rect::new(text_x + 5.0, y, box_w, h),
             p.subtext,
         );
     } else {
@@ -301,15 +302,20 @@ fn draw_row(
     let mid = area.y + h / 2.0;
     let row_radius = (radius * 0.5).min(8.0);
     if state.selected {
+        let (back, bar) = if state.armed {
+            (p.armed, p.warning)
+        } else {
+            (p.selected, p.accent)
+        };
         canvas.fill(
             Rect::new(area.x, area.y + 1.0, area.w, area.h - 2.0),
             row_radius,
-            p.selected,
+            back,
         );
         canvas.fill(
             Rect::new(area.x + 3.0, mid - m.scaled(7.0), 3.0, m.scaled(14.0)),
             row_radius.min(1.5),
-            p.accent,
+            bar,
         );
     }
     let icon = Rect::new(area.x + 12.0, mid - m.icon / 2.0, m.icon, m.icon);
@@ -332,7 +338,12 @@ fn draw_row(
     {
         if item.has_actions {
             right = keycap(canvas, p, "Tab", right, mid, m) - 6.0;
-            right = ending_at(canvas, "Actions", Font::Hint, right, area.y, h, p.icon) - 14.0;
+            let tab = if item.browse.is_some() {
+                "Browse"
+            } else {
+                "Actions"
+            };
+            right = ending_at(canvas, tab, Font::Hint, right, area.y, h, p.icon) - 14.0;
         }
         right = keycap(canvas, p, "Enter", right, mid, m) - 6.0;
         right = ending_at(canvas, item.verb, Font::Hint, right, area.y, h, p.icon) - 14.0;
@@ -665,9 +676,207 @@ fn glyph(canvas: &mut dyn Canvas, which: Glyph, x: f32, y: f32, k: f32, color: C
             line(canvas, &[(-6.5, 8.0), (0.0, -8.0), (6.5, 8.0)]);
             line(canvas, &[(-4.0, 2.0), (4.0, 2.0)]);
         }
+        Glyph::File => {
+            line(
+                canvas,
+                &[
+                    (2.0, -9.0),
+                    (-6.0, -9.0),
+                    (-6.0, 9.0),
+                    (6.5, 9.0),
+                    (6.5, -4.5),
+                    (2.0, -9.0),
+                    (2.0, -4.5),
+                    (6.5, -4.5),
+                ],
+            );
+        }
+        Glyph::Play => {
+            line(
+                canvas,
+                &[(-8.0, -6.0), (0.5, 0.0), (-8.0, 6.0), (-8.0, -6.0)],
+            );
+            line(canvas, &[(4.0, -6.0), (4.0, 6.0)]);
+            line(canvas, &[(8.0, -6.0), (8.0, 6.0)]);
+        }
+        Glyph::Next | Glyph::Previous => {
+            let d = if which == Glyph::Next { 1.0 } else { -1.0 };
+            line(
+                canvas,
+                &[
+                    (-6.0 * d, -6.5),
+                    (4.0 * d, 0.0),
+                    (-6.0 * d, 6.5),
+                    (-6.0 * d, -6.5),
+                ],
+            );
+            line(canvas, &[(7.0 * d, -6.5), (7.0 * d, 6.5)]);
+        }
+        Glyph::Mute => {
+            line(
+                canvas,
+                &[
+                    (-8.5, -3.0),
+                    (-5.0, -3.0),
+                    (0.0, -7.0),
+                    (0.0, 7.0),
+                    (-5.0, 3.0),
+                    (-8.5, 3.0),
+                    (-8.5, -3.0),
+                ],
+            );
+            line(canvas, &[(3.5, -2.7), (8.9, 2.7)]);
+            line(canvas, &[(8.9, -2.7), (3.5, 2.7)]);
+        }
         Glyph::Drop => {
             ring(canvas, 0.0, 2.0, 6.0, 6.0, -30.0, 210.0);
             line(canvas, &[(-5.2, -1.0), (0.0, -9.0), (5.2, -1.0)]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::model::{Key, Mods};
+    use crate::app::testing::{FakeHost, apps, displays, temp_dir};
+
+    /// Draws nothing, but checks what it is asked to draw.
+    struct Blank;
+
+    impl Canvas for Blank {
+        fn fill(&mut self, area: Rect, _: f32, _: Color) {
+            assert!(area.x.is_finite() && area.y.is_finite());
+            assert!(area.w >= 0.0 && area.h >= 0.0, "{area:?}");
+        }
+        fn stroke(&mut self, area: Rect, _: f32, _: f32, _: Color) {
+            assert!(area.w >= 0.0 && area.h >= 0.0, "{area:?}");
+        }
+        fn line(&mut self, _: &[(f32, f32)], _: f32, _: Color) {}
+        fn text_width(&mut self, text: &str, _: Font) -> f32 {
+            text.chars().count() as f32 * 7.0
+        }
+        fn text(&mut self, text: &str, _: Font, _: Rect, _: Color, marked: &[usize], _: Color) {
+            let length = text.chars().count();
+            assert!(marked.iter().all(|&at| at < length), "{text:?} {marked:?}");
+        }
+        fn image(&mut self, _: &Image, _: Rect) {}
+        fn clip(&mut self, _: Option<Rect>) {}
+    }
+
+    /// A panic would end the app, so it is given a long run of random input.
+    #[test]
+    fn no_input_ends_the_app() {
+        const TEXTS: [&str; 40] = [
+            "f",
+            "te",
+            "restart",
+            "sanly settings",
+            "settings",
+            "clip",
+            "kill ",
+            "~/",
+            "/",
+            "~",
+            "1",
+            "0",
+            " ",
+            "9999999999999999999",
+            "/0",
+            "%",
+            "^",
+            "(",
+            ")",
+            "-",
+            ".",
+            "e",
+            " in ",
+            "5 km in mi",
+            "-40 °c in f",
+            "2081-13-45",
+            "bs",
+            "2081-01-01 to ad",
+            "tomorrow",
+            " + ",
+            " weeks",
+            "g ",
+            "!w ",
+            "https://",
+            ">",
+            "password",
+            "uuid",
+            "नेपाल",
+            "e\u{301}🇳🇵",
+            "\n\t\0",
+        ];
+        const KEYS: [Key; 19] = [
+            Key::Enter,
+            Key::Escape,
+            Key::Tab,
+            Key::Backspace,
+            Key::Delete,
+            Key::Up,
+            Key::Down,
+            Key::Left,
+            Key::Right,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+            Key::Space,
+            Key::Logo,
+            Key::Char('a'),
+            Key::Char('1'),
+            Key::Char('9'),
+            Key::F(4),
+        ];
+        let mut launcher = Launcher::new(&temp_dir("random"), Box::new(FakeHost));
+        launcher.set_displays(displays());
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as usize % below
+        };
+        let steps = std::env::var("SANLY_RANDOM_STEPS").map_or(20_000, |n| n.parse().unwrap());
+        for _ in 0..steps {
+            // Rows that are gone may still be pointed at.
+            let row = random(launcher.items.len() + 3);
+            match random(16) {
+                0..5 => {
+                    // Short texts are the ones that mean something.
+                    if random(3) == 0 {
+                        let ctrl = Mods {
+                            ctrl: true,
+                            ..Mods::default()
+                        };
+                        launcher.key(Key::Char('a'), ctrl);
+                    }
+                    launcher.type_text(TEXTS[random(TEXTS.len())]);
+                }
+                5..11 => {
+                    let mods = Mods {
+                        ctrl: random(5) == 0,
+                        shift: random(5) == 0,
+                        alt: random(9) == 0,
+                        logo: random(20) == 0,
+                    };
+                    launcher.key(KEYS[random(KEYS.len())], mods);
+                }
+                11 => _ = launcher.click(row),
+                12 => launcher.right_click(row),
+                13 => _ = launcher.hover(row),
+                14 => launcher.wheel(random(9) as isize - 4),
+                _ => match random(5) {
+                    0 => launcher.show(),
+                    1 => launcher.set_apps(apps(&["Firefox", "Files", "İstanbul", "ßtraße", ""])),
+                    2 => launcher.set_apps(Vec::new()),
+                    3 => launcher.clipboard_changed(TEXTS[random(TEXTS.len())].repeat(9)),
+                    _ => launcher.set_displays(displays().split_off(random(3))),
+                },
+            }
+            paint(&mut Blank, &launcher, &launcher.style().colors(true, 0));
         }
     }
 }

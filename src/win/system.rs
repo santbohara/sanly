@@ -3,8 +3,9 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, LUID};
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LUID};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::Security::*;
@@ -19,14 +20,17 @@ use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEM
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Shutdown::LockWorkStation;
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemWindowsDirectoryW};
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_VOLUME_MUTE,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use super::{install, wide};
-use crate::app::model::{Date, Host, Power, Process};
+use super::{install, wide, winkey};
+use crate::app::model::{Date, Host, Media, Power, Process};
 use crate::app::theme::BRAND;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -38,13 +42,24 @@ pub fn config_dir() -> PathBuf {
         .join("Sanly")
 }
 
-/// Runs a shell verb such as `open` or `runas`.
-fn execute(verb: PCWSTR, file: &str, parameters: Option<&str>) {
+/// The full path of something in the Windows folder, such as
+/// `System32\cmd.exe`. By its bare name a program is first looked for beside
+/// Sanly, which may be running from Downloads, or in the user's folder.
+pub fn in_windows(path: &str) -> PathBuf {
+    let mut buffer = [0u16; 260];
+    // SAFETY: Windows writes no more than the buffer holds.
+    let length = unsafe { GetSystemWindowsDirectoryW(Some(&mut buffer)) } as usize;
+    let folder = String::from_utf16_lossy(&buffer[..length.min(buffer.len())]);
+    PathBuf::from(folder).join(path)
+}
+
+/// Runs a shell verb such as `open` or `runas`. Whether it started.
+fn execute(verb: PCWSTR, file: &str, parameters: Option<&str>) -> bool {
     let file = HSTRING::from(file);
     let parameters = parameters.map(HSTRING::from);
     let home = std::env::var_os("USERPROFILE").map(HSTRING::from);
     // SAFETY: every string outlives the call.
-    unsafe {
+    let result = unsafe {
         ShellExecuteW(
             None,
             verb,
@@ -54,8 +69,10 @@ fn execute(verb: PCWSTR, file: &str, parameters: Option<&str>) {
                 .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
             home.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
             SW_SHOWNORMAL,
-        );
-    }
+        )
+    };
+    // Errors are numbers up to 32.
+    result.0 as usize > 32
 }
 
 pub fn launch(id: &str, admin: bool) {
@@ -67,21 +84,48 @@ pub fn open(target: &str) {
     execute(w!("open"), target, None);
 }
 
+/// Opens a text file, in Notepad if no program is set for its kind.
+pub fn edit(path: &str) {
+    if !execute(w!("open"), path, None) {
+        let notepad = in_windows("System32\\notepad.exe");
+        execute(
+            w!("open"),
+            &notepad.to_string_lossy(),
+            Some(&format!("\"{path}\"")),
+        );
+    }
+}
+
 pub fn reveal(path: &str) {
     execute(
         w!("open"),
-        "explorer.exe",
+        &in_windows("explorer.exe").to_string_lossy(),
         Some(&format!("/select,\"{path}\"")),
     );
 }
 
 pub fn run_command(command: &str, admin: bool) {
     let verb = if admin { w!("runas") } else { w!("open") };
-    execute(verb, "cmd.exe", Some(&format!("/k {command}")));
+    let shell = in_windows("System32\\cmd.exe");
+    // With /s only the outer quotes are taken off, whatever is inside.
+    execute(
+        verb,
+        &shell.to_string_lossy(),
+        Some(&format!("/s /k \"{command}\"")),
+    );
+}
+
+pub fn media(action: Media) {
+    winkey::tap(match action {
+        Media::PlayPause => VK_MEDIA_PLAY_PAUSE,
+        Media::Next => VK_MEDIA_NEXT_TRACK,
+        Media::Previous => VK_MEDIA_PREV_TRACK,
+        Media::Mute => VK_VOLUME_MUTE,
+    });
 }
 
 fn shutdown(arguments: &[&str]) {
-    let _ = Command::new("shutdown.exe")
+    let _ = Command::new(in_windows("System32\\shutdown.exe"))
         .args(arguments)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
@@ -142,24 +186,67 @@ pub fn kill(pid: u32) {
     }
 }
 
-/// Copies `text` to the clipboard.
-pub fn set_clipboard(window: HWND, text: &str) {
-    let text = wide(text);
-    // SAFETY: the memory is sized for `text`, and the clipboard owns it once
-    // SetClipboardData succeeds.
-    unsafe {
-        if OpenClipboard(Some(window)).is_err() {
-            return;
+/// Opens the clipboard, which another program may be holding for a moment.
+fn open_clipboard(window: HWND) -> bool {
+    for wait in [0, 5, 10, 20, 40] {
+        std::thread::sleep(Duration::from_millis(wait));
+        // SAFETY: our own window.
+        if unsafe { OpenClipboard(Some(window)) }.is_ok() {
+            return true;
         }
-        let _ = EmptyClipboard();
-        if let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2) {
-            let at = GlobalLock(memory).cast::<u16>();
-            if !at.is_null() {
-                std::ptr::copy_nonoverlapping(text.as_ptr(), at, text.len());
-                let _ = GlobalUnlock(memory);
-                let _ = SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0)));
+    }
+    false
+}
+
+/// Adds `bytes` to the open clipboard, as `format`.
+fn put(format: u32, bytes: &[u8]) {
+    // SAFETY: the memory is sized for `bytes`. The clipboard owns it once it
+    // takes it, and until then it is ours to free.
+    unsafe {
+        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
+            return;
+        };
+        let at = GlobalLock(memory).cast::<u8>();
+        if !at.is_null() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+            let _ = GlobalUnlock(memory);
+            if SetClipboardData(format, Some(HANDLE(memory.0))).is_ok() {
+                return;
             }
         }
+        let _ = GlobalFree(Some(memory));
+    }
+}
+
+/// What tells clipboard histories, and the copy Windows sends to other
+/// devices, to leave the contents out.
+const EXCLUDE: PCWSTR = w!("ExcludeClipboardContentFromMonitorProcessing");
+const IN_HISTORY: PCWSTR = w!("CanIncludeInClipboardHistory");
+const IN_CLOUD: PCWSTR = w!("CanUploadToCloudClipboard");
+
+fn format(name: PCWSTR) -> u32 {
+    // SAFETY: registering a format name has no preconditions.
+    unsafe { RegisterClipboardFormatW(name) }
+}
+
+/// Copies `text` to the clipboard. A `secret` is marked as not to be kept.
+pub fn set_clipboard(window: HWND, text: &str, secret: bool) {
+    if !open_clipboard(window) {
+        return;
+    }
+    let text: Vec<u8> = wide(text).iter().flat_map(|u| u.to_le_bytes()).collect();
+    // SAFETY: the clipboard is open, and closed again below.
+    unsafe {
+        let _ = EmptyClipboard();
+    }
+    if secret {
+        for mark in [EXCLUDE, IN_HISTORY, IN_CLOUD] {
+            put(format(mark), &0u32.to_le_bytes());
+        }
+    }
+    put(u32::from(CF_UNICODETEXT.0), &text);
+    // SAFETY: opened above.
+    unsafe {
         let _ = CloseClipboard();
     }
 }
@@ -167,19 +254,15 @@ pub fn set_clipboard(window: HWND, text: &str) {
 /// Whether the program that copied asked for it not to be remembered, as
 /// password managers do. The clipboard must be open.
 fn private_clipboard() -> bool {
-    // SAFETY: registering a format name has no preconditions.
-    let format = |name: PCWSTR| unsafe { RegisterClipboardFormatW(name) };
     // SAFETY: only asks what the clipboard holds.
     let present = |name| unsafe { IsClipboardFormatAvailable(format(name)).is_ok() };
-    if present(w!("ExcludeClipboardContentFromMonitorProcessing"))
-        || present(w!("Clipboard Viewer Ignore"))
-    {
+    if present(EXCLUDE) || present(w!("Clipboard Viewer Ignore")) {
         return true;
     }
     // This marker is a number, where zero asks to be left out.
     // SAFETY: the number is read only if the memory is large enough for it.
     unsafe {
-        let Ok(handle) = GetClipboardData(format(w!("CanIncludeInClipboardHistory"))) else {
+        let Ok(handle) = GetClipboardData(format(IN_HISTORY)) else {
             return false;
         };
         let memory = HGLOBAL(handle.0);
@@ -195,10 +278,12 @@ fn private_clipboard() -> bool {
 
 /// The clipboard's text. With `keep`, private contents are left out.
 pub fn clipboard_text(window: HWND, keep: bool) -> Option<String> {
+    if !open_clipboard(window) {
+        return None;
+    }
     // SAFETY: the data is only read while the clipboard is open, within the
     // size Windows reports for it.
     unsafe {
-        OpenClipboard(Some(window)).ok()?;
         if keep && private_clipboard() {
             let _ = CloseClipboard();
             return None;

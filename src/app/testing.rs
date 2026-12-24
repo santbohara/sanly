@@ -1,8 +1,9 @@
 //! Stand-ins for the system, used by tests.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::display::Display;
+use super::files::Entry;
 use super::model::{AppEntry, Date, Host, Process};
 
 pub struct FakeHost;
@@ -63,6 +64,26 @@ impl Host for FakeHost {
 
     fn fonts(&self) -> Vec<String> {
         ["Arial", "Consolas", "Georgia"].map(String::from).to_vec()
+    }
+
+    fn home(&self) -> Option<PathBuf> {
+        Some("/home/me".into())
+    }
+
+    fn list(&self, folder: &Path) -> Option<Vec<Entry>> {
+        let entry = |(name, folder): (&str, bool)| Entry {
+            name: name.into(),
+            folder,
+            hidden: name.starts_with('.'),
+        };
+        let home = [
+            (".config", true),
+            ("Documents", true),
+            ("Downloads", true),
+            ("my notes.txt", false),
+            ("notes.txt", false),
+        ];
+        (folder == Path::new("/home/me")).then(|| home.map(entry).to_vec())
     }
 }
 

@@ -7,9 +7,10 @@ use super::calc;
 use super::config::Config;
 use super::dates;
 use super::devtools;
+use super::files;
 use super::history::History;
 use super::matcher;
-use super::model::{Action, AppEntry, Date, Glyph, Host, Icon, Item, Power, Process};
+use super::model::{Action, AppEntry, Date, Glyph, Host, Icon, Item, Media, Power, Process};
 use super::units;
 
 const MAX_APPS: usize = 30;
@@ -24,6 +25,8 @@ pub struct Context<'a> {
     pub host: &'a dyn Host,
     /// Filled on the first `kill` query and reused while it is typed.
     pub processes: &'a mut Option<Vec<Process>>,
+    /// The folder read last, while a path is typed.
+    pub folder: &'a mut Option<files::Folder>,
 }
 
 pub fn app_item(app: &AppEntry, matched: Vec<usize>, section: &'static str) -> Item {
@@ -117,13 +120,16 @@ fn memory(bytes: u64) -> String {
     }
 }
 
+/// The programs running now, the largest first.
+pub fn running(host: &dyn Host) -> Vec<Process> {
+    let mut all = host.processes();
+    all.sort_by_key(|p| std::cmp::Reverse(p.memory));
+    all
+}
+
 fn process_rows(filter: &str, context: &mut Context) -> Vec<Item> {
     let host = context.host;
-    let all = context.processes.get_or_insert_with(|| {
-        let mut all = host.processes();
-        all.sort_by_key(|p| std::cmp::Reverse(p.memory));
-        all
-    });
+    let all = context.processes.get_or_insert_with(|| running(host));
     let filter = filter.to_lowercase();
     let mut rows: Vec<Item> = all
         .iter()
@@ -166,14 +172,7 @@ fn process_rows(filter: &str, context: &mut Context) -> Vec<Item> {
 fn tool_row(query: &str, host: &dyn Host) -> Option<Item> {
     let (command, rest) = query.split_once(' ').unwrap_or((query, ""));
     let rest = rest.trim();
-    let row = |value: String, what: &str| {
-        Item::answer(
-            "Tools",
-            Glyph::Tool,
-            value,
-            format!("{what} · Enter to copy"),
-        )
-    };
+    let row = |value: String, what: &str| Item::answer("Tools", Glyph::Tool, value, what);
     match command.to_lowercase().as_str() {
         "uuid" if rest.is_empty() => {
             let mut bytes = [0; 16];
@@ -187,10 +186,10 @@ fn tool_row(query: &str, host: &dyn Host) -> Option<Item> {
                 rest.parse().ok().filter(|n| (4..=128).contains(n))?
             };
             let password = devtools::password(length, |out| host.random(out))?;
-            Some(row(
-                password,
-                &format!("Random password, {length} characters"),
-            ))
+            let what = format!("Random password, {length} characters");
+            let mut item = row(password.clone(), &what);
+            item.action = Action::CopySecret(password);
+            Some(item)
         }
         "base64" if !rest.is_empty() => {
             Some(row(devtools::base64_encode(rest.as_bytes()), "Base64"))
@@ -317,7 +316,40 @@ type Builtin = (
 
 fn commands() -> Vec<Builtin> {
     let power = Action::Power;
+    let media = Action::Media;
     vec![
+        (
+            "Play or pause",
+            "Whatever is playing",
+            &["pause", "media", "music"],
+            Glyph::Play,
+            media(Media::PlayPause),
+            "Run",
+        ),
+        (
+            "Next track",
+            "Skip to the next one",
+            &["skip"],
+            Glyph::Next,
+            media(Media::Next),
+            "Run",
+        ),
+        (
+            "Previous track",
+            "Go back to the one before",
+            &[],
+            Glyph::Previous,
+            media(Media::Previous),
+            "Run",
+        ),
+        (
+            "Mute sound",
+            "Turn the sound off, or on again",
+            &["unmute", "volume", "silence"],
+            Glyph::Mute,
+            media(Media::Mute),
+            "Run",
+        ),
         (
             "Lock",
             "Lock this computer",
@@ -569,6 +601,11 @@ pub fn search(query: &str, context: &mut Context) -> Vec<Item> {
         return process_rows(trimmed.get(5..).unwrap_or("").trim(), context);
     }
 
+    let files = files::rows(trimmed, context.host, context.folder);
+    if !files.is_empty() {
+        return files;
+    }
+
     let query = trimmed.trim_end();
     let custom = &context.config.bangs;
     if let Some(found) = bangs::find(query, custom) {
@@ -599,18 +636,13 @@ pub fn search(query: &str, context: &mut Context) -> Vec<Item> {
     rows.extend(tool_row(query, context.host));
     rows.extend(date_rows(query, context.host));
     if let Some(value) = units::convert(query) {
-        rows.push(Item::answer(
-            "Convert",
-            Glyph::Convert,
-            value,
-            format!("{query} · Enter to copy"),
-        ));
+        rows.push(Item::answer("Convert", Glyph::Convert, value, query));
     } else if let Some(value) = calc::evaluate(query) {
         rows.push(Item::answer(
             "Calculator",
             Glyph::Calculator,
             calc::format(value),
-            format!("{query} · Enter to copy"),
+            query,
         ));
     }
     if let Some(url) = as_url(query) {
@@ -676,6 +708,7 @@ mod tests {
                 clips: &clips,
                 host: &FakeHost,
                 processes: &mut None,
+                folder: &mut None,
             },
         )
     }
@@ -705,6 +738,7 @@ mod tests {
                 clips: &Default::default(),
                 host: &FakeHost,
                 processes: &mut None,
+                folder: &mut None,
             };
             let items = search(query, &mut context);
             items
@@ -727,6 +761,21 @@ mod tests {
         assert_eq!(titles("base64 hi")[0], "aGk=");
         assert_eq!(titles("epoch 0")[0], "1970-01-01 00:00:00 UTC");
         assert_eq!(titles("example.com")[0], "https://example.com");
+    }
+
+    #[test]
+    fn paths_own_the_list_while_they_lead_somewhere() {
+        assert_eq!(titles("~/no"), ["notes.txt", "my notes.txt"]);
+        assert_eq!(
+            titles("~/nothing here"),
+            ["Search the web for “~/nothing here”"]
+        );
+    }
+
+    #[test]
+    fn a_password_is_copied_as_a_secret() {
+        let rows = run("pw 20", &Config::default(), &[]);
+        assert_eq!(rows[0].action, Action::CopySecret(rows[0].title.clone()));
     }
 
     #[test]

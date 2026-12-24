@@ -33,9 +33,10 @@ act the same.
 - Window 680 wide. At the default text size of 13: search box 52 high, result
   row 46, section title 26, icon 28. All of these follow the text size.
 - Any installed text font can be chosen; the system font is the default.
-- Results are grouped: Apps, Commands, Calculator, Link, Run, Web.
+- Results are grouped: Apps, Files, Commands, Calculator, Link, Run, Web.
 - The selected row has an accent bar and shows `Open [Enter]` and `Actions [Tab]`.
-- Light, dark or system theme, with a selectable accent colour and opacity.
+- Light, dark or system theme in one of seven palettes, with a selectable accent
+  colour and opacity. A test keeps the text of every palette readable.
 - Recently used apps rank higher and appear while the box is empty.
 
 | Key | Action |
@@ -43,8 +44,9 @@ act the same.
 | Windows key tapped alone (Windows), Alt+Space (Linux) | Show or hide (configurable) |
 | Up, Down, Page Up, Page Down | Move |
 | Enter | Open |
+| Ctrl+1 to Ctrl+9 | Open that result, counted from the search box |
 | Ctrl+Shift+Enter | Run as administrator (Windows) |
-| Tab or right-click | More actions |
+| Tab or right-click | More actions; on a folder, Tab looks inside |
 | Ctrl+Shift+E | Show in file manager |
 | Ctrl+Shift+C | Copy path |
 | Esc | Go back, then close |
@@ -93,7 +95,8 @@ shut down; settings; setup and autostart; tray icon; release pipeline; and the
 tools below.
 
 **0.2**
-File search, switching and controlling open windows, volume and media keys.
+Done: looking through folders by path; play, next, previous and mute.
+To do: searching files by name, switching and controlling open windows, volume.
 
 **0.3**
 Wi-Fi and Bluetooth, night light, dark mode, time in other cities, system

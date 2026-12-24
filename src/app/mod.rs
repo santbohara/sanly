@@ -7,6 +7,7 @@ pub mod dates;
 pub mod devtools;
 pub mod display;
 pub mod editor;
+pub mod files;
 pub mod focus;
 pub mod history;
 pub mod hotkey;

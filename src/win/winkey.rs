@@ -77,6 +77,14 @@ fn send(events: &[INPUT]) -> bool {
     sent == events.len() as u32
 }
 
+/// Presses and releases `key` as if on the keyboard.
+pub fn tap(key: VIRTUAL_KEY) {
+    send(&[
+        key_event(key, KEYBD_EVENT_FLAGS(0), OURS),
+        key_event(key, KEYEVENTF_KEYUP, OURS),
+    ]);
+}
+
 /// Releases the Windows key without Start opening.
 fn release_quietly(logo: VIRTUAL_KEY) -> bool {
     send(&[

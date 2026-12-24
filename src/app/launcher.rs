@@ -3,10 +3,12 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::config::{Config, Position, Store};
 use super::display::Display;
 use super::editor::Editor;
+use super::files;
 use super::history::History;
 use super::hotkey::Hotkey;
 use super::layout::{self, Layout, Metrics};
@@ -20,6 +22,8 @@ const MAX_CLIPS: usize = 50;
 const MAX_CLIP_BYTES: usize = 100_000;
 /// Settings show at least this many rows at once.
 const SETTINGS_ROWS: usize = 9;
+/// Clicks closer together than this are one double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 enum Mode {
     Search,
@@ -57,7 +61,10 @@ pub struct Launcher {
     mode: Mode,
     /// The row waiting for a second Enter.
     pub armed: Option<usize>,
+    /// When it began to wait.
+    armed_at: Instant,
     processes: Option<Vec<Process>>,
+    folder: Option<files::Folder>,
     autostart: bool,
     installed: Option<bool>,
     /// The connected displays, as the platform last listed them.
@@ -88,7 +95,9 @@ impl Launcher {
             scroll: 0,
             mode: Mode::Search,
             armed: None,
+            armed_at: Instant::now(),
             processes: None,
+            folder: None,
             autostart,
             installed,
             displays: Vec::new(),
@@ -101,6 +110,7 @@ impl Launcher {
         Style {
             margin: self.config.margin,
             theme: self.config.theme,
+            palette: self.config.palette,
             accent: self.config.accent,
             opacity: self.config.opacity,
         }
@@ -117,6 +127,7 @@ impl Launcher {
         self.refresh_environment();
         self.editor.set("");
         self.processes = None;
+        self.folder = None;
         if self.config.setup_done {
             self.mode = Mode::Search;
         } else {
@@ -214,6 +225,11 @@ impl Launcher {
         matches!(self.mode, Mode::Fonts { .. })
     }
 
+    /// Whether Esc leads back to another list, rather than closing.
+    pub fn has_back(&self) -> bool {
+        !matches!(self.mode, Mode::Search | Mode::Settings { setup: true })
+    }
+
     /// Whether the list reads from its first row downward. Settings always do;
     /// results start next to the search box.
     pub fn downward(&self) -> bool {
@@ -306,6 +322,7 @@ impl Launcher {
                         clips: &self.clips,
                         host: self.host.as_ref(),
                         processes: &mut self.processes,
+                        folder: &mut self.folder,
                     },
                 );
             }
@@ -319,6 +336,7 @@ impl Launcher {
                     hotkey_error: self.hotkey_error.as_deref(),
                     capturing: matches!(self.mode, Mode::Capture { .. }),
                     clips: self.clips.len(),
+                    recent: self.history.len(),
                     displays: &self.displays,
                     filter: &query,
                 });
@@ -351,18 +369,20 @@ impl Launcher {
         self.step(rows * direction, wrap);
     }
 
+    /// Back to the list the actions came from, if they are open.
     fn leave_actions(&mut self) {
         if let Mode::Actions {
             back,
             selected,
             scroll,
             ..
-        } = std::mem::replace(&mut self.mode, Mode::Search)
+        } = &mut self.mode
         {
-            self.items = back;
-            self.selected = selected;
-            self.scroll = scroll;
+            self.items = std::mem::take(back);
+            self.selected = *selected;
+            self.scroll = *scroll;
             self.armed = None;
+            self.mode = Mode::Search;
         }
     }
 
@@ -472,6 +492,16 @@ impl Launcher {
                 ));
                 rows
             }
+            Action::Open(path) if item.section == files::SECTION => vec![
+                row(Glyph::Open, "Open", item.action.clone(), "Open"),
+                row(
+                    Glyph::Folder,
+                    "Show in folder",
+                    Action::Reveal(path.clone()),
+                    "Open",
+                ),
+                row(Glyph::Copy, "Copy path", Action::Copy(path.clone()), "Copy"),
+            ],
             Action::Open(url) => vec![
                 row(Glyph::Open, "Open", item.action.clone(), "Open"),
                 row(Glyph::Copy, "Copy link", Action::Copy(url.clone()), "Copy"),
@@ -531,6 +561,7 @@ impl Launcher {
         };
         if item.confirm && self.armed != Some(self.selected) {
             self.armed = Some(self.selected);
+            self.armed_at = Instant::now();
             return Vec::new();
         }
         let action = item.action.clone();
@@ -548,18 +579,32 @@ impl Launcher {
             }
             Action::Open(target) => vec![Effect::Open(target), Effect::Hide],
             Action::Copy(text) => vec![Effect::Copy(text), Effect::Hide],
+            Action::CopySecret(text) => vec![Effect::CopySecret(text), Effect::Hide],
             Action::Run { command, admin } => {
                 let admin = admin || (as_admin && self.host.can_elevate());
                 vec![Effect::Run { command, admin }, Effect::Hide]
             }
             Action::Reveal(path) => vec![Effect::Reveal(path), Effect::Hide],
             Action::Power(power) => vec![Effect::Hide, Effect::Power(power)],
+            Action::Media(media) => vec![Effect::Media(media), Effect::Hide],
             Action::Kill(pid) => {
-                if let Some(processes) = &mut self.processes {
-                    processes.retain(|p| p.pid != pid);
-                }
+                // The list may be old, and the number since given to another
+                // program, which must not be the one that ends.
+                let mut now = search::running(self.host.as_ref());
+                let name_in = |list: &[Process]| {
+                    let found = list.iter().find(|p| p.pid == pid);
+                    found.map(|p| p.name.clone())
+                };
+                let listed = self.processes.as_deref().and_then(name_in);
+                let same = listed.is_some() && listed == name_in(&now);
+                now.retain(|p| p.pid != pid);
+                self.processes = Some(now);
                 self.rebuild();
-                vec![Effect::Kill(pid)]
+                if same {
+                    vec![Effect::Kill(pid)]
+                } else {
+                    Vec::new()
+                }
             }
             Action::Complete(text) => {
                 self.mode = Mode::Search;
@@ -709,21 +754,33 @@ impl Launcher {
         vec![Effect::SetHotkey(self.config.hotkey.clone())]
     }
 
-    /// What is selected, as text to copy.
-    fn copy_text(&self) -> Option<String> {
+    /// Copies what is selected, if it is text.
+    fn copy_selected(&self) -> Option<Effect> {
         match &self.items.get(self.selected)?.action {
-            Action::Copy(text) => Some(text.clone()),
-            Action::Open(target) => Some(target.clone()),
-            Action::Run { command, .. } => Some(command.clone()),
+            Action::Copy(text) => Some(Effect::Copy(text.clone())),
+            Action::CopySecret(text) => Some(Effect::CopySecret(text.clone())),
+            Action::Open(target) => Some(Effect::Copy(target.clone())),
+            Action::Run { command, .. } => Some(Effect::Copy(command.clone())),
             _ => None,
         }
     }
 
     fn selected_path(&self) -> Option<String> {
-        let Action::Launch { id, .. } = &self.items.get(self.selected)?.action else {
-            return None;
-        };
-        self.apps.iter().find(|a| &a.id == id)?.path.clone()
+        let item = self.items.get(self.selected)?;
+        match &item.action {
+            Action::Launch { id, .. } => self.apps.iter().find(|a| &a.id == id)?.path.clone(),
+            Action::Open(path) if item.section == files::SECTION => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    /// Opens the row at `place` among those shown, the best match being 0.
+    fn open_place(&mut self, place: usize) -> Vec<Effect> {
+        if self.in_settings() || place >= self.visible_rows(&self.sections()) {
+            return Vec::new();
+        }
+        self.hover(self.scroll + place);
+        self.activate(false)
     }
 
     fn edited(&mut self) {
@@ -762,8 +819,14 @@ impl Launcher {
                     self.leave_actions();
                 }
             }
-            Key::Tab => match self.items.get(self.selected).map(|i| i.action.clone()) {
-                Some(Action::Complete(text)) => return self.perform(Action::Complete(text), false),
+            Key::Tab => match self.items.get(self.selected) {
+                Some(Item {
+                    action: Action::Complete(text),
+                    ..
+                })
+                | Some(Item {
+                    browse: Some(text), ..
+                }) => return self.perform(Action::Complete(text.clone()), false),
                 _ => self.open_actions(),
             },
             Key::Left | Key::Right if self.in_settings() => {
@@ -808,9 +871,12 @@ impl Launcher {
                 return match self.editor.selection() {
                     Some(text) => vec![Effect::Copy(text)],
                     None => self
-                        .copy_text()
-                        .map_or_else(Vec::new, |text| vec![Effect::Copy(text), Effect::Hide]),
+                        .copy_selected()
+                        .map_or_else(Vec::new, |copy| vec![copy, Effect::Hide]),
                 };
+            }
+            Key::Char(digit @ '1'..='9') if ctrl && !shift => {
+                return self.open_place(usize::from(digit as u8 - b'1'));
             }
             Key::Char('x') if ctrl => {
                 if let Some(text) = self.editor.selection() {
@@ -851,6 +917,9 @@ impl Launcher {
 
     pub fn click(&mut self, row: usize) -> Vec<Effect> {
         if row >= self.items.len() {
+            return Vec::new();
+        }
+        if self.armed == Some(row) && self.armed_at.elapsed() < DOUBLE_CLICK {
             return Vec::new();
         }
         self.hover(row);
@@ -1002,6 +1071,84 @@ mod tests {
         assert!(l.key(Key::Enter, NONE).is_empty());
         assert_eq!(l.armed, Some(0));
         assert_eq!(l.key(Key::Enter, NONE).len(), 2);
+    }
+
+    #[test]
+    fn a_double_click_is_not_a_second_thought() {
+        let mut l = launcher("double-click", true);
+        l.type_text("restart");
+        assert!(l.click(0).is_empty());
+        assert!(l.click(0).is_empty());
+        assert_eq!(l.armed, Some(0));
+        l.armed_at = Instant::now().checked_sub(DOUBLE_CLICK).unwrap();
+        assert_eq!(l.click(0).len(), 2);
+    }
+
+    #[test]
+    fn only_the_program_that_was_listed_is_ended() {
+        let mut l = launcher("kill", true);
+        l.type_text("kill fire");
+        l.key(Key::Enter, NONE);
+        assert_eq!(l.key(Key::Enter, NONE), [Effect::Kill(10)]);
+        assert_eq!(l.items[0].title, "No matching process");
+
+        // Its number now belongs to a program with another name.
+        l.show();
+        l.type_text("kill fire");
+        l.processes.as_mut().unwrap()[0].name = "firewall".into();
+        l.type_text("w");
+        l.key(Key::Enter, NONE);
+        assert!(l.key(Key::Enter, NONE).is_empty());
+    }
+
+    #[test]
+    fn a_number_opens_the_row_at_that_place() {
+        let mut l = launcher("place", true);
+        l.type_text("fi");
+        let second = l.items[1].title.clone();
+        let effects = l.key(Key::Char('2'), CTRL);
+        let launch = Effect::Launch {
+            id: second,
+            admin: false,
+        };
+        assert_eq!(effects, [launch, Effect::Hide]);
+        assert!(l.key(Key::Char('9'), CTRL).is_empty());
+        // It asks before it does harm, like Enter.
+        l.show();
+        l.type_text("restart");
+        assert!(l.key(Key::Char('1'), CTRL).is_empty());
+        assert_eq!(l.armed, Some(0));
+        assert!(Key::Char('1').opens(CTRL) && Key::Enter.opens(NONE));
+        assert!(!Key::Char('1').opens(NONE) && !Key::Down.opens(NONE));
+    }
+
+    #[test]
+    fn tab_looks_into_a_folder() {
+        let mut l = launcher("browse", true);
+        l.type_text("~/doc");
+        l.key(Key::Tab, NONE);
+        assert_eq!(l.editor.text(), "~/Documents/");
+        l.editor.set("");
+        l.type_text("~/notes");
+        l.key(Key::Tab, NONE);
+        let titles: Vec<_> = l.items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, ["Open", "Show in folder", "Copy path"]);
+        assert!(l.has_back());
+    }
+
+    #[test]
+    fn clearing_the_clipboard_stays_in_the_settings() {
+        let mut l = launcher("clear-clips", true);
+        l.config.clipboard_history = true;
+        l.clipboard_changed("one".into());
+        l.type_text("sanly settings");
+        l.key(Key::Enter, NONE);
+        l.type_text("clear");
+        assert_eq!(l.items.len(), 2);
+        l.key(Key::Enter, NONE);
+        assert!(l.in_settings());
+        assert_eq!(l.items.len(), 1);
+        assert_eq!(l.items[0].subtitle, "Nothing remembered");
     }
 
     #[test]
