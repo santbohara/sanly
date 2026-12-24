@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::display::DisplayChoice;
+use super::theme::{SCHEMES, Scheme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Position {
@@ -33,7 +34,8 @@ pub struct Config {
     pub margin: u32,
     pub corner_radius: u32,
     pub theme: ThemeMode,
-    /// `0xRRGGBB`; `None` follows the system accent colour.
+    pub palette: &'static Scheme,
+    /// `0xRRGGBB`; `None` follows the palette, or the system for our own.
     pub accent: Option<u32>,
     pub opacity: u32,
     pub max_results: u32,
@@ -59,6 +61,7 @@ impl Default for Config {
             margin: 24,
             corner_radius: 12,
             theme: ThemeMode::System,
+            palette: &SCHEMES[0],
             accent: None,
             opacity: 97,
             max_results: 8,
@@ -140,6 +143,9 @@ impl Config {
                     "dark" => c.theme = ThemeMode::Dark,
                     _ => {}
                 },
+                "palette" => {
+                    c.palette = SCHEMES.iter().find(|s| s.id == value).unwrap_or(c.palette);
+                }
                 "accent" => c.accent = parse_color(&value),
                 "opacity" => c.opacity = number.map_or(c.opacity, |n| n.clamp(OPACITY_MIN, 100)),
                 "max_results" => {
@@ -168,7 +174,7 @@ impl Config {
         c
     }
 
-    fn entries(&self) -> [(&'static str, String); 15] {
+    fn entries(&self) -> [(&'static str, String); 16] {
         let position = match self.position {
             Position::Top => "top",
             Position::Bottom => "bottom",
@@ -186,6 +192,7 @@ impl Config {
             ("margin", self.margin.to_string()),
             ("corner_radius", self.corner_radius.to_string()),
             ("theme", quoted(theme)),
+            ("palette", quoted(self.palette.id)),
             ("accent", quoted(&accent)),
             ("opacity", self.opacity.to_string()),
             ("max_results", self.max_results.to_string()),
@@ -202,7 +209,7 @@ impl Config {
     /// unknown lines stay as they are.
     pub fn merged_into(&self, text: &str) -> String {
         let entries = self.entries();
-        let mut written = [false; 15];
+        let mut written = [false; 16];
         let mut out = String::new();
         if text.trim().is_empty() {
             out.push_str(
@@ -250,20 +257,28 @@ impl Store {
         }
     }
 
+    /// The file as it is. An editor may have left bytes that are not UTF-8,
+    /// which must not cost the user the rest of it.
+    fn read(&self) -> String {
+        let bytes = std::fs::read(&self.path).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
     pub fn load(&self) -> Config {
-        std::fs::read_to_string(&self.path)
-            .map(|text| Config::parse(&text))
-            .unwrap_or_default()
+        Config::parse(&self.read())
     }
 
     pub fn save(&self, config: &Config) {
-        let text = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let text = self.read();
         write_atomic(&self.path, &config.merged_into(&text));
     }
 }
 
 /// Replaces `path` in one step, so a crash cannot leave half a file.
 pub fn write_atomic(path: &Path, text: &str) {
+    // A link, such as dotfile managers make, stays a link to the new contents.
+    let linked = path.is_symlink().then(|| std::fs::canonicalize(path).ok());
+    let path = linked.as_ref().and_then(|l| l.as_deref()).unwrap_or(path);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -276,6 +291,7 @@ pub fn write_atomic(path: &Path, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::testing::temp_dir;
 
     #[test]
     fn the_font_is_saved_and_its_size_kept_in_range() {
@@ -304,6 +320,18 @@ mod tests {
     }
 
     #[test]
+    fn the_palette_is_saved_and_an_unknown_one_ignored() {
+        for scheme in &SCHEMES {
+            let config = Config {
+                palette: scheme,
+                ..Config::default()
+            };
+            assert_eq!(Config::parse(&config.merged_into("")), config);
+        }
+        assert_eq!(Config::parse("palette = \"mine\"").palette.id, "sanly");
+    }
+
+    #[test]
     fn the_display_is_saved() {
         assert_eq!(Config::parse("").display, DisplayChoice::Mouse);
         // Windows names displays like this.
@@ -313,6 +341,31 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(Config::parse(&config.merged_into("")), config);
+    }
+
+    #[test]
+    fn a_byte_that_is_not_text_costs_nothing_else() {
+        let store = Store::new(&temp_dir("bad-byte"));
+        let text = b"margin = 77\nbang.zz = \"https://z/{query}\"\n# caf\xe9\n";
+        std::fs::write(&store.path, text).unwrap();
+        let config = store.load();
+        assert_eq!(config.margin, 77);
+        store.save(&config);
+        assert_eq!(store.load(), config);
+        assert_eq!(config.bangs.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_stays_linked() {
+        let dir = temp_dir("linked");
+        let store = Store::new(&dir);
+        let real = dir.join("real.toml");
+        std::fs::write(&real, "margin = 5\n").unwrap();
+        std::os::unix::fs::symlink(&real, &store.path).unwrap();
+        store.save(&store.load());
+        assert!(store.path.is_symlink());
+        assert!(std::fs::read_to_string(real).unwrap().contains("position"));
     }
 
     #[test]

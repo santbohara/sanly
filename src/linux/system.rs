@@ -5,9 +5,9 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::apps::{command_of, desktop_entry, in_path, xdg_dir};
+use super::apps::{command_of, desktop_entry, home, in_path, xdg_dir};
 use crate::app::hotkey::Hotkey;
-use crate::app::model::{Date, Host, Key, Power, Process};
+use crate::app::model::{Date, Host, Key, Media, Power, Process};
 use crate::app::theme::BRAND;
 
 pub fn config_dir() -> PathBuf {
@@ -30,8 +30,7 @@ pub fn wayland() -> bool {
 /// The display KWin has the pointer on. Under Wayland the X server only knows
 /// where the pointer was when it last crossed an X11 window.
 pub fn kwin_display() -> Option<String> {
-    let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_uppercase().contains("KDE"));
-    if !kde || !wayland() {
+    if !desktop_is("KDE") || !wayland() {
         return None;
     }
     let service = "org.kde.KWin";
@@ -52,12 +51,26 @@ pub fn kwin_display() -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-fn gnome() -> bool {
-    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_uppercase().contains("GNOME"))
+fn desktop_is(name: &str) -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_uppercase().contains(name))
 }
+
+/// Set for Sanly alone, by the AppImage it may run from or by what started it.
+/// Other programs would take these for their own.
+const OWN_VARIABLES: [&str; 6] = [
+    "APPIMAGE",
+    "APPDIR",
+    "ARGV0",
+    "OWD",
+    "DESKTOP_STARTUP_ID",
+    "XDG_ACTIVATION_TOKEN",
+];
 
 /// Starts a program that lives on after Sanly, without zombies.
 fn spawn(command: &mut Command) -> bool {
+    for variable in OWN_VARIABLES {
+        command.env_remove(variable);
+    }
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -93,8 +106,12 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
 /// Runs `command` in the first terminal program found.
 fn in_terminal(command: &[String]) {
     let own = std::env::var("TERMINAL").unwrap_or_default();
-    let terminals: [(&str, &[&str]); 11] = [
+    // The desktop's own terminal, where another is installed too.
+    let native = if desktop_is("KDE") { "konsole" } else { "" };
+    let terminals: [(&str, &[&str]); 13] = [
         (own.as_str(), &["-e"]),
+        ("xdg-terminal-exec", &[]),
+        (native, &["-e"]),
         ("x-terminal-emulator", &["-e"]),
         ("ptyxis", &["--"]),
         ("gnome-terminal", &["--"]),
@@ -108,7 +125,8 @@ fn in_terminal(command: &[String]) {
     ];
     for (terminal, flags) in terminals {
         if !terminal.is_empty() && in_path(terminal) {
-            spawn(Command::new(terminal).args(flags).args(command));
+            let mut start = Command::new(terminal);
+            spawn(start.args(flags).args(command).current_dir(home()));
             return;
         }
     }
@@ -134,7 +152,7 @@ pub fn launch(desktop_file: &Path) {
         .get("Path")
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
-        .unwrap_or_else(super::apps::home);
+        .unwrap_or_else(home);
     spawn(Command::new(program).args(args).current_dir(folder));
 }
 
@@ -179,6 +197,46 @@ pub fn power(action: Power) {
             run("systemctl", &["poweroff"]);
         }
     }
+}
+
+const PLAYER_PREFIX: &str = "org.mpris.MediaPlayer2.";
+
+/// Sends `method` to the media player that is playing, or else to the first.
+fn control_player(method: &str) {
+    let bus = |rest: &[&str]| {
+        let mut args = vec!["--user", "--timeout=1"];
+        args.extend(rest);
+        output("busctl", &args)
+    };
+    let (object, interface) = ("/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player");
+    let names = bus(&["--no-legend", "--acquired", "list"]).unwrap_or_default();
+    let players: Vec<&str> = names
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| name.starts_with(PLAYER_PREFIX))
+        .collect();
+    let playing = |name: &&&str| {
+        bus(&["get-property", name, object, interface, "PlaybackStatus"])
+            .is_some_and(|status| status.contains("Playing"))
+    };
+    if let Some(name) = players.iter().find(playing).or(players.first()) {
+        bus(&["call", name, object, interface, method]);
+    }
+}
+
+pub fn media(action: Media) {
+    // A player may be slow to answer, which must not hold up the window.
+    std::thread::spawn(move || match action {
+        Media::PlayPause => control_player("PlayPause"),
+        Media::Next => control_player("Next"),
+        Media::Previous => control_player("Previous"),
+        Media::Mute if in_path("wpctl") => {
+            run("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]);
+        }
+        Media::Mute => {
+            run("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "toggle"]);
+        }
+    });
 }
 
 pub fn kill(pid: u32) {
@@ -280,6 +338,16 @@ pub struct Appearance {
     pub accent: u32,
 }
 
+/// The accent colour chosen in KDE, such as `AccentColor=61,174,233`.
+fn kde_accent(globals: &str) -> Option<u32> {
+    let chosen = globals
+        .lines()
+        .find_map(|l| l.strip_prefix("AccentColor="))?;
+    let mut parts = chosen.split(',').map(|n| n.trim().parse::<u8>().ok());
+    let mut next = || parts.next().flatten().map(u32::from);
+    Some((next()? << 16) | (next()? << 8) | next()?)
+}
+
 pub fn appearance() -> Appearance {
     let gsetting = |key: &str| output("gsettings", &["get", "org.gnome.desktop.interface", key]);
     let config = xdg_dir("XDG_CONFIG_HOME", ".config");
@@ -291,7 +359,9 @@ pub fn appearance() -> Appearance {
         Some(scheme) if scheme.contains("prefer-light") => false,
         _ => {
             let light_gtk = has("gtk-3.0/settings.ini", &|l| {
-                l.replace(' ', "") == "gtk-application-prefer-dark-theme=0"
+                let line = l.replace(' ', "");
+                let stated = line.strip_prefix("gtk-application-prefer-dark-theme=");
+                matches!(stated, Some("0" | "false"))
             });
             // Without a stated preference, dark suits an overlay best.
             !light_gtk
@@ -300,10 +370,14 @@ pub fn appearance() -> Appearance {
                 })
         }
     };
-    let accent = match gsetting("accent-color")
-        .as_deref()
-        .map(|s| s.trim_matches('\''))
-    {
+    // GNOME's setting exists on other desktops too, but only GNOME shows it.
+    let kde = desktop_is("KDE")
+        .then(|| std::fs::read_to_string(config.join("kdeglobals")).ok())
+        .flatten()
+        .and_then(|globals| kde_accent(&globals));
+    let named = gsetting("accent-color");
+    let accent = match named.as_deref().map(|s| s.trim_matches('\'')) {
+        _ if kde.is_some() => kde.unwrap_or(BRAND),
         Some("blue") => 0x3584E4,
         Some("teal") => 0x2190A4,
         Some("green") => 0x3A944A,
@@ -397,7 +471,7 @@ impl Host for LinuxHost {
     }
 
     fn offers_desktop_shortcut(&self) -> bool {
-        wayland() && gnome() && in_path("gsettings")
+        wayland() && desktop_is("GNOME") && in_path("gsettings")
     }
 
     fn fonts(&self) -> Vec<String> {
@@ -429,6 +503,14 @@ impl Host for LinuxHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_accent_kde_is_set_to() {
+        let globals = "[General]\nAccentColor=61,174,233\n";
+        assert_eq!(kde_accent(globals), Some(0x3DAEE9));
+        assert_eq!(kde_accent("[General]\nAccentColor=none\n"), None);
+        assert_eq!(kde_accent(""), None);
+    }
 
     #[test]
     fn writes_gnome_shortcuts() {

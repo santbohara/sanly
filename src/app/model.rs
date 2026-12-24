@@ -1,10 +1,13 @@
 //! Types shared by search, the launcher, drawing and the platforms.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::config::ThemeMode;
+use super::files;
 use super::layout::Rect;
+use super::theme::{self, Palette, Scheme};
 
 /// A small bitmap with premultiplied alpha, four bytes a pixel, in the channel
 /// order of the platform that made it: RGBA on Linux, BGRA on Windows.
@@ -146,6 +149,11 @@ pub enum Glyph {
     Contrast,
     Drop,
     Text,
+    File,
+    Play,
+    Next,
+    Previous,
+    Mute,
 }
 
 #[derive(Clone)]
@@ -164,6 +172,16 @@ pub enum Power {
     ShutDown,
 }
 
+/// Controls for whatever is playing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Media {
+    PlayPause,
+    Next,
+    Previous,
+    /// Turns the sound off, or on again.
+    Mute,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
     Install,
@@ -176,6 +194,7 @@ pub enum Setting {
     Margin,
     Radius,
     Theme,
+    Palette,
     Accent,
     Opacity,
     MaxResults,
@@ -201,12 +220,15 @@ pub enum Action {
     },
     Open(String),
     Copy(String),
+    /// Copies a password, which nothing should remember.
+    CopySecret(String),
     Run {
         command: String,
         admin: bool,
     },
     Reveal(String),
     Power(Power),
+    Media(Media),
     Kill(u32),
     /// Replaces the query, to continue typing from it.
     Complete(String),
@@ -236,6 +258,8 @@ pub struct Item {
     /// Enter must be pressed twice.
     pub confirm: bool,
     pub has_actions: bool,
+    /// What Tab types to look inside this folder, instead of listing actions.
+    pub browse: Option<String>,
 }
 
 impl Item {
@@ -257,6 +281,7 @@ impl Item {
             action,
             confirm: false,
             has_actions: false,
+            browse: None,
         }
     }
 
@@ -298,12 +323,15 @@ pub enum Effect {
     },
     Open(String),
     Copy(String),
+    /// Copy, marked so that clipboard histories leave it out.
+    CopySecret(String),
     Run {
         command: String,
         admin: bool,
     },
     Reveal(String),
     Power(Power),
+    Media(Media),
     Kill(u32),
     /// Read the clipboard and hand it back through `Launcher::paste`.
     RequestPaste,
@@ -337,6 +365,14 @@ pub trait Host {
     fn fonts(&self) -> Vec<String>;
     /// A tap of the Windows key alone can be the shortcut.
     fn has_logo_tap(&self) -> bool;
+    /// What `~` stands for.
+    fn home(&self) -> Option<PathBuf> {
+        std::env::home_dir()
+    }
+    /// What is in a folder, or `None` if it cannot be read.
+    fn list(&self, folder: &Path) -> Option<Vec<files::Entry>> {
+        files::read(folder)
+    }
 }
 
 /// The look of the window, which the platform needs to place and draw it.
@@ -344,8 +380,23 @@ pub trait Host {
 pub struct Style {
     pub margin: u32,
     pub theme: ThemeMode,
+    pub palette: &'static Scheme,
     pub accent: Option<u32>,
     pub opacity: u32,
+}
+
+impl Style {
+    /// The colours to draw with, given whether the system is dark, and its
+    /// accent colour.
+    pub fn colors(&self, dark: bool, accent: u32) -> Palette {
+        let dark = match self.theme {
+            ThemeMode::System => dark,
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+        };
+        let system = (!self.palette.has_accent()).then_some(accent);
+        theme::palette(self.palette, dark, self.accent.or(system), self.opacity)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,6 +429,14 @@ pub struct Mods {
     pub shift: bool,
     pub alt: bool,
     pub logo: bool,
+}
+
+impl Key {
+    /// Whether this opens a row. Held down, such a key must count only once,
+    /// or it would answer its own "Press again".
+    pub fn opens(self, mods: Mods) -> bool {
+        self == Key::Enter || (mods.ctrl && matches!(self, Key::Char('1'..='9')))
+    }
 }
 
 #[cfg(test)]

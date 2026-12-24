@@ -30,14 +30,12 @@ use self::canvas::Renderer;
 use self::system::WindowsHost;
 use self::winkey::WinKey;
 use crate::Command;
-use crate::app::config::ThemeMode;
 use crate::app::display::Display;
 use crate::app::focus::{self, SETTLE, Verdict};
 use crate::app::hotkey::Hotkey;
 use crate::app::launcher::Launcher;
 use crate::app::layout::Layout;
 use crate::app::model::{AppEntry, Effect, Key, Mods};
-use crate::app::theme;
 
 const CLASS: PCWSTR = w!("SanlyWindow");
 const HOTKEY_ID: i32 = 1;
@@ -274,13 +272,8 @@ impl App {
             self.request_scan();
         }
         let style = self.launcher.style();
-        let (system_dark, system_accent) = system::appearance();
-        let dark = match style.theme {
-            ThemeMode::System => system_dark,
-            ThemeMode::Light => false,
-            ThemeMode::Dark => true,
-        };
-        let palette = theme::palette(dark, style.accent.unwrap_or(system_accent), style.opacity);
+        let (dark, accent) = system::appearance();
+        let palette = style.colors(dark, accent);
         let margin = style.margin as f32;
         let height = (self.work.bottom - self.work.top) as f32 / self.scale;
         self.launcher.max_height = height - margin - 8.0;
@@ -450,11 +443,13 @@ impl App {
                 Effect::Open(target) => system::open(&target),
                 Effect::Copy(text) => {
                     self.launcher.clipboard_changed(text.clone());
-                    system::set_clipboard(self.window, &text);
+                    system::set_clipboard(self.window, &text, false);
                 }
+                Effect::CopySecret(text) => system::set_clipboard(self.window, &text, true),
                 Effect::Run { command, admin } => system::run_command(&command, admin),
                 Effect::Reveal(path) => system::reveal(&path),
                 Effect::Power(action) => system::power(action),
+                Effect::Media(action) => system::media(action),
                 Effect::Kill(pid) => system::kill(pid),
                 Effect::RequestPaste => {
                     if let Some(text) = system::clipboard_text(self.window, false) {
@@ -475,7 +470,7 @@ impl App {
                 }
                 Effect::OpenConfig => {
                     let path = system::config_dir().join("config.toml");
-                    system::open(&path.to_string_lossy());
+                    system::edit(&path.to_string_lossy());
                 }
                 Effect::ChangeDisplay => self.choose_display(false),
                 Effect::DesktopShortcut | Effect::Restyle => {}
@@ -612,6 +607,10 @@ impl App {
                 // Alt+F4 stays with Windows, which closes the launcher.
                 if mods.alt && key == Key::F(4) && !self.launcher.capturing() {
                     return None;
+                }
+                // This bit is set while a key is held down.
+                if lparam.0 & (1 << 30) != 0 && key.opens(mods) {
+                    return Some(LRESULT(0));
                 }
                 let was_capturing = self.launcher.capturing();
                 let effects = self.launcher.key(key, mods);

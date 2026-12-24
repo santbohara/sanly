@@ -46,14 +46,29 @@ impl Parser<'_> {
         let mut value = self.term()?;
         loop {
             if self.eat('+') {
-                value += self.term()?;
+                value += self.addend(value)?;
             } else if self.eat('-') || self.eat('−') {
-                value -= self.term()?;
+                value -= self.addend(value)?;
             } else {
                 return Some(value);
             }
             self.operations += 1;
         }
+    }
+
+    /// A term to add to `value` or take from it. A bare percentage is that
+    /// share of `value`: `200 + 10%` is 220.
+    fn addend(&mut self, value: f64) -> Option<f64> {
+        self.peek();
+        let start = self.at;
+        let term = self.term()?;
+        let text: String = self.chars[start..self.at].iter().collect();
+        let percentage = text.trim_end().strip_suffix('%').is_some_and(|number| {
+            number
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ' '))
+        });
+        Some(if percentage { value * term } else { term })
     }
 
     fn term(&mut self) -> Option<f64> {
@@ -128,7 +143,11 @@ impl Parser<'_> {
         let next = self.peek();
         let is_of = self.word() == "of";
         self.at = start;
-        is_of || matches!(next, None | Some('+' | '-' | '*' | '/' | ')' | '^'))
+        is_of
+            || matches!(
+                next,
+                None | Some('+' | '-' | '−' | '*' | '×' | '/' | '÷' | ')' | '^')
+            )
     }
 
     fn primary(&mut self) -> Option<f64> {
@@ -263,6 +282,11 @@ mod tests {
         assert_eq!(calc("-2^2").as_deref(), Some("-4"));
         assert_eq!(calc("50% of 200").as_deref(), Some("100"));
         assert_eq!(calc("7 % 3").as_deref(), Some("1"));
+        assert_eq!(calc("200 + 10%").as_deref(), Some("220"));
+        assert_eq!(calc("200 - 12.5 % + 5").as_deref(), Some("180"));
+        assert_eq!(calc("200 + 10% * 2").as_deref(), Some("200.2"));
+        assert_eq!(calc("200 + 10% of 50").as_deref(), Some("205"));
+        assert_eq!(calc("50% × 8").as_deref(), Some("4"));
         assert_eq!(calc("1,500 x 3").as_deref(), Some("4500"));
         assert_eq!(calc("0xff + 1").as_deref(), Some("256"));
         assert_eq!(calc("5!").as_deref(), Some("120"));

@@ -237,6 +237,28 @@ impl SkiaCanvas<'_> {
         Rect::new(r.x * s, r.y * s, r.w * s, r.h * s)
     }
 
+    /// Fills the window behind everything else. Blending that many pixels would
+    /// be most of the work of a frame. They are still clear, so only the rows
+    /// with corners are blended and the rest are set.
+    fn fill_window(&mut self, radius: f32, color: Color) {
+        let (width, height) = (self.pixmap.width() as usize, self.pixmap.height() as usize);
+        let corner = radius.ceil() as usize;
+        let paint = solid(color);
+        for y in [0, height - 2 * corner] {
+            let edge = Rect::new(0.0, y as f32, width as f32, 2.0 * corner as f32);
+            if let Some(path) = rounded(edge, radius) {
+                let still = Transform::identity();
+                self.pixmap
+                    .fill_path(&path, &paint, FillRule::Winding, still, None);
+            }
+        }
+        let color = tiny_skia::ColorU8::from_rgba(color.r, color.g, color.b, color.a).premultiply();
+        let pixel = [color.red(), color.green(), color.blue(), color.alpha()];
+        let rows = corner * width * 4..(height - corner) * width * 4;
+        let pixels = &mut self.pixmap.data_mut()[rows];
+        pixels.as_chunks_mut::<4>().0.fill(pixel);
+    }
+
     /// Glyph positions of `text` from x = 0, in device pixels.
     fn place(&mut self, text: &str, size: f32, bold: bool, marked: &[usize]) -> Vec<Placed> {
         let mut x = 0.0;
@@ -289,6 +311,15 @@ impl SkiaCanvas<'_> {
 impl Canvas for SkiaCanvas<'_> {
     fn fill(&mut self, area: Rect, radius: f32, color: Color) {
         let mut area = area;
+        let whole = self.scaled(area);
+        let size = (self.pixmap.width() as f32, self.pixmap.height() as f32);
+        let r = radius * self.scale;
+        if (whole.x, whole.y) == (0.0, 0.0)
+            && (whole.w.round(), whole.h.round()) == size
+            && whole.h > 4.0 * r + 4.0
+        {
+            return self.fill_window(r, color);
+        }
         if let Some(clip) = self.clip {
             let right = area.right().min(clip.right());
             area.x = area.x.max(clip.x);
@@ -441,7 +472,28 @@ mod tests {
     use crate::app::testing::{FakeHost, apps, temp_dir};
     use crate::app::{paint, theme};
 
-    /// Writes pictures of the launcher when `SANLY_SNAPSHOT_DIR` is set.
+    #[test]
+    fn the_window_is_filled_as_if_it_were_blended() {
+        let mut fonts = Fonts::load("").unwrap();
+        let color = Color::rgba(0x1D1E24, 247);
+        let area = Rect::new(0.0, 0.0, 60.0, 80.0);
+        let mut quick = Pixmap::new(60, 80).unwrap();
+        let mut canvas = SkiaCanvas {
+            pixmap: &mut quick,
+            fonts: &mut fonts,
+            scale: 1.0,
+            text: 13.0,
+            clip: None,
+        };
+        canvas.fill(area, 12.0, color);
+        let mut blended = Pixmap::new(60, 80).unwrap();
+        let path = rounded(area, 12.0).unwrap();
+        let still = Transform::identity();
+        blended.fill_path(&path, &solid(color), FillRule::Winding, still, None);
+        let same = |(a, b): (&u8, &u8)| a.abs_diff(*b) <= 1;
+        assert!(quick.data().iter().zip(blended.data()).all(same));
+    }
+
     #[test]
     fn family_names_are_not_read_as_patterns() {
         assert_eq!(pattern(""), "sans-serif");
@@ -449,12 +501,13 @@ mod tests {
         assert_eq!(pattern("M+ 1p:bold,x-y"), "M+ 1p\\:bold\\,x\\-y");
     }
 
+    /// Writes pictures of the launcher when `SANLY_SNAPSHOT_DIR` is set.
     #[test]
     fn snapshots() {
         let Some(out) = std::env::var_os("SANLY_SNAPSHOT_DIR").map(PathBuf::from) else {
             return;
         };
-        let cases: [(&str, &str, bool, Position, u32, bool); 6] = [
+        let cases: [(&str, &str, bool, Position, u32, bool); 9] = [
             ("apps-bottom-dark", "fi", true, Position::Bottom, 12, false),
             (
                 "calc-top-light",
@@ -482,6 +535,23 @@ mod tests {
                 false,
             ),
             ("empty-bottom-dark", "", true, Position::Bottom, 12, false),
+            (
+                "files-bottom-dark",
+                "~/do",
+                true,
+                Position::Bottom,
+                12,
+                false,
+            ),
+            ("media-top-light", "track", false, Position::Top, 12, false),
+            (
+                "armed-bottom-dark",
+                "restart",
+                true,
+                Position::Bottom,
+                12,
+                false,
+            ),
         ];
         for (name, query, dark, position, radius, actions) in cases {
             let dir = temp_dir(name);
@@ -507,7 +577,7 @@ mod tests {
             launcher.set_apps(list);
             launcher.show();
             launcher.type_text(query);
-            if query == "settings" {
+            if ["settings", "restart"].contains(&query) {
                 launcher.key(Key::Enter, Mods::default());
             }
             if actions {
@@ -517,7 +587,7 @@ mod tests {
             let mut fonts = Fonts::load(&launcher.config.font).unwrap();
             let layout = launcher.layout();
             let mut pixmap = Pixmap::new(680, layout.height as u32).unwrap();
-            let palette = theme::palette(dark, theme::BRAND, 100);
+            let palette = theme::palette(&theme::SCHEMES[0], dark, Some(theme::BRAND), 100);
             paint::paint(
                 &mut SkiaCanvas {
                     pixmap: &mut pixmap,

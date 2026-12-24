@@ -662,7 +662,7 @@ mod tests {
             if query == "settings" {
                 launcher.key(Key::Enter, Mods::default());
             }
-            let palette = theme::palette(dark, theme::BRAND, 100);
+            let palette = theme::palette(&theme::SCHEMES[0], dark, Some(theme::BRAND), 100);
             renderer.render(&launcher, &palette, 1.0).unwrap();
             save(&renderer, &out, name);
         }
@@ -714,7 +714,7 @@ mod tests {
             } else {
                 launcher.type_text("fi");
             }
-            let palette = theme::palette(true, theme::BRAND, 100);
+            let palette = theme::palette(&theme::SCHEMES[0], true, Some(theme::BRAND), 100);
             renderer.render(&launcher, &palette, 1.25).unwrap();
             save(&renderer, &out, name);
         }
@@ -758,7 +758,7 @@ mod tests {
             launcher.set_apps(found.clone());
             launcher.show();
             launcher.type_text(query);
-            let palette = theme::palette(true, theme::BRAND, 100);
+            let palette = theme::palette(&theme::SCHEMES[0], true, Some(theme::BRAND), 100);
             renderer.render(&launcher, &palette, 1.25).unwrap();
             save(&renderer, &out, &format!("win-installed-{query}"));
         }

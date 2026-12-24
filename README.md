@@ -60,7 +60,8 @@ The hook looks only for that key being tapped and records nothing.
 | Type | To |
 | --- | --- |
 | part of a name | open an app |
-| `2^10 + 5` | calculate |
+| `~/doc`, `/etc/`, `C:\Users\` | look through folders and open files |
+| `2^10 + 5`, `200 + 10%` | calculate |
 | `10 km to mi`, `72 f to c`, `5 ropani to sqm` | convert units |
 | `bs`, `bs 2026-12-21`, `ad 2083-09-06` | convert Nepali (BS) and English (AD) dates |
 | `example.com` | open a link |
@@ -70,18 +71,26 @@ The hook looks only for that key being tapped and records nothing.
 | `clip` | pick from recently copied text |
 | `uuid`, `pw 20`, `base64 text`, `unbase64 dGV4dA==` | make or convert a value |
 | `urlencode a b`, `urldecode a%20b`, `epoch`, `epoch 0` | make or convert a value |
+| `play`, `next track`, `previous track`, `mute` | control music and sound |
 | `lock`, `sleep`, `sign out`, `restart`, `shut down` | control the computer |
 | `sanly settings`, `sanly setup`, `quit sanly` | manage Sanly |
 
 Anything else can be searched on the web. Ending a program, signing out,
 restarting and shutting down ask for a second Enter.
 
+A path starts with `~/` or `/` on Linux, and with `~\` or a drive such as `C:\` on
+Windows. Hidden files show once you type the start of their name. On Linux, play
+and next track need `busctl`, which comes with systemd, and mute needs `wpctl` or
+`pactl`.
+
 | Key | Action |
 | --- | --- |
 | Up, Down, Page Up, Page Down, Ctrl+P, Ctrl+N | move |
 | Enter | open |
+| Ctrl+1 to Ctrl+9 | open that result, counted from the search box |
 | Ctrl+Shift+Enter | run as administrator (Windows) |
-| Tab, or right-click | more actions |
+| Tab, or right-click | more actions; on a folder, Tab looks inside |
+| Ctrl+Backspace | delete a word, or go up a folder |
 | Ctrl+Shift+E | show in the file manager |
 | Ctrl+Shift+C | copy the path |
 | Left, Right | change a setting (add Shift for bigger steps) |
@@ -99,7 +108,8 @@ you make them.
 | Margin | 0 to 400, from that edge of the screen | 24 |
 | Corner radius | 0 (square) to 32 | 12 |
 | Theme | system, light, dark | system |
-| Accent colour | system, or one of six colours | system |
+| Theme palette | Sanly, Catppuccin, Dracula, Gruvbox, Nord, Solarized or Tokyo Night, each light and dark | Sanly |
+| Accent colour | system (or the palette's own), or one of six colours | system |
 | Opacity | 60% to 100% | 97% |
 | Font | the system font, or any installed text font | system |
 | Font size | 10 to 18; rows and icons follow it | 13 |
@@ -127,7 +137,9 @@ bang.rs = "https://docs.rs/releases/search?query={query}"
 
 Sanly sends nothing anywhere. A web search or link opens in your browser only
 when you choose it. Clipboard history is off unless you turn it on, is kept in
-memory only, and skips text that password managers mark as private.
+memory only, and skips text that password managers mark as private. A password
+made with `pw` is marked the same way, so clipboard histories that respect the
+mark do not keep it.
 
 ## Build
 

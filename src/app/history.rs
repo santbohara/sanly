@@ -47,6 +47,11 @@ impl History {
         self.save();
     }
 
+    /// How many apps are remembered.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn contains(&self, id: &str) -> bool {
         self.entries.contains_key(id)
     }

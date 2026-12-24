@@ -7,7 +7,7 @@ use super::config::{
 use super::display::{Display, DisplayChoice};
 use super::hotkey::Hotkey;
 use super::model::{Action, Glyph, Item, Key, Setting};
-use super::theme::ACCENTS;
+use super::theme::{ACCENTS, SCHEMES};
 
 pub struct State<'a> {
     pub config: &'a Config,
@@ -18,6 +18,8 @@ pub struct State<'a> {
     pub hotkey_error: Option<&'a str>,
     pub capturing: bool,
     pub clips: usize,
+    /// How many apps the history remembers.
+    pub recent: usize,
     pub displays: &'a [Display],
     pub filter: &'a str,
 }
@@ -135,16 +137,26 @@ fn row(state: &State, section: &'static str, setting: Setting) -> Item {
                 .into(),
                 "Change",
             ),
+            Setting::Palette => (
+                Glyph::Drop,
+                "Theme palette",
+                "The colours of the light and dark themes".into(),
+                c.palette.name.into(),
+                "Change",
+            ),
             Setting::Accent => (
                 Glyph::Drop,
                 "Accent colour",
                 "For the selection and matched letters".into(),
-                ACCENTS
-                    .iter()
-                    .find(|(color, _)| *color == c.accent)
-                    .map(|(_, name)| (*name).to_string())
-                    .or_else(|| c.accent.map(|a| format!("#{a:06X}")))
-                    .unwrap_or_default(),
+                match c.accent {
+                    None if c.palette.has_accent() => "From palette".into(),
+                    accent => ACCENTS
+                        .iter()
+                        .find(|(color, _)| *color == accent)
+                        .map(|(_, name)| (*name).to_string())
+                        .or_else(|| accent.map(|a| format!("#{a:06X}")))
+                        .unwrap_or_default(),
+                },
                 "Change",
             ),
             Setting::Opacity => (
@@ -189,14 +201,21 @@ fn row(state: &State, section: &'static str, setting: Setting) -> Item {
             Setting::ClearClipboard => (
                 Glyph::Trash,
                 "Clear clipboard history",
-                format!("{} entries", state.clips),
+                match state.clips {
+                    1 => "1 text remembered".into(),
+                    n => format!("{n} texts remembered"),
+                },
                 String::new(),
                 "Clear",
             ),
             Setting::ClearRecent => (
                 Glyph::Trash,
                 "Clear recent apps",
-                "Forgets what you opened".into(),
+                match state.recent {
+                    0 => "Nothing remembered".into(),
+                    1 => "1 app remembered".into(),
+                    n => format!("{n} apps remembered"),
+                },
                 String::new(),
                 "Clear",
             ),
@@ -253,7 +272,7 @@ pub fn rows(state: &State) -> Vec<Item> {
     } else {
         list.extend(
             [
-                Position, Display, Margin, Radius, Theme, Accent, Opacity, Font, FontSize,
+                Position, Display, Margin, Radius, Theme, Palette, Accent, Opacity, Font, FontSize,
                 MaxResults,
             ]
             .map(|s| ("Window", s)),
@@ -348,6 +367,9 @@ pub fn change(config: &mut Config, setting: Setting, by: i32, large: bool, wrap:
                 config.theme,
                 by,
             );
+        }
+        Setting::Palette => {
+            config.palette = cycle(&SCHEMES.each_ref(), config.palette, by);
         }
         Setting::Accent => config.accent = cycle(&ACCENTS.map(|a| a.0), config.accent, by),
         Setting::Opacity => config.opacity = step(config.opacity, by, 5, OPACITY_MIN, 100, wrap),

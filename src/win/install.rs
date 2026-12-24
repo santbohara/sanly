@@ -9,6 +9,7 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
+use super::system::in_windows;
 use super::wide;
 
 const UNINSTALL_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sanly");
@@ -102,9 +103,11 @@ pub fn uninstall() {
             exe.display(),
             dir.display()
         );
-        let _ = Command::new("cmd.exe")
+        // The folder it runs in is where it looks for `ping`.
+        let system = in_windows("System32");
+        let _ = Command::new(system.join("cmd.exe"))
             .raw_arg(format!("/c \"{script}\""))
-            .current_dir(std::env::temp_dir())
+            .current_dir(system)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }

@@ -30,7 +30,6 @@ use self::canvas::{Fonts, SkiaCanvas};
 use self::keyboard::Keymap;
 use self::system::{Appearance, LinuxHost};
 use crate::Command;
-use crate::app::config::ThemeMode;
 use crate::app::display::{Display, DisplayChoice};
 use crate::app::focus::{self, SETTLE, Verdict};
 use crate::app::hotkey::Hotkey;
@@ -140,16 +139,20 @@ struct App {
     geometry: Area,
     layout: Option<Layout>,
     clipboard: Option<String>,
+    /// What was copied is a password.
+    secret: bool,
+    /// The key let go last, and when.
+    released: (Keycode, Timestamp),
     time: Timestamp,
     quit: bool,
 }
 
 fn socket_path() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join("sanly.sock"),
-        // SAFETY: `getuid` has no arguments and cannot fail.
-        None => PathBuf::from(format!("/tmp/sanly-{}.sock", unsafe { libc::getuid() })),
-    }
+    let private = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty());
+    // Not in /tmp, where another user could take the name first.
+    let dir = private.map_or_else(system::config_dir, PathBuf::from);
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("sanly.sock")
 }
 
 fn word(command: Command) -> &'static str {
@@ -277,6 +280,7 @@ pub fn run(command: Command, background: bool) -> Result<(), Box<dyn Error>> {
             .event_mask(
                 EventMask::EXPOSURE
                     | EventMask::KEY_PRESS
+                    | EventMask::KEY_RELEASE
                     | EventMask::BUTTON_PRESS
                     | EventMask::POINTER_MOTION
                     | EventMask::FOCUS_CHANGE
@@ -407,6 +411,8 @@ pub fn run(command: Command, background: bool) -> Result<(), Box<dyn Error>> {
         geometry: screen_area,
         layout: None,
         clipboard: None,
+        secret: false,
+        released: (0, CURRENT_TIME),
         time: CURRENT_TIME,
         quit: false,
     };
@@ -750,17 +756,12 @@ impl App {
         self.dirty = false;
         self.follow_font();
         self.fit_height();
-        let style = self.launcher.style();
-        let dark = match style.theme {
-            ThemeMode::System => self.appearance.dark,
-            ThemeMode::Light => false,
-            ThemeMode::Dark => true,
-        };
-        let palette = theme::palette(
-            dark,
-            style.accent.unwrap_or(self.appearance.accent),
-            style.opacity,
-        );
+        let mut style = self.launcher.style();
+        // Nothing shows through a window without transparency.
+        if self.depth != 32 {
+            style.opacity = 100;
+        }
+        let palette = style.colors(self.appearance.dark, self.appearance.accent);
 
         let layout_height = self.launcher.layout().height;
         let width = (WIDTH * self.scale).round() as u32;
@@ -892,9 +893,12 @@ impl App {
         Ok(())
     }
 
-    fn set_clipboard(&mut self, text: String) -> Result<(), Box<dyn Error>> {
-        self.launcher.clipboard_changed(text.clone());
+    fn set_clipboard(&mut self, text: String, secret: bool) -> Result<(), Box<dyn Error>> {
+        if !secret {
+            self.launcher.clipboard_changed(text.clone());
+        }
         self.clipboard = Some(text);
+        self.secret = secret;
         self.conn
             .set_selection_owner(self.window, self.atoms.CLIPBOARD, self.time)?;
         Ok(())
@@ -911,17 +915,30 @@ impl App {
         let mut answered = false;
         if let Some(text) = &self.clipboard {
             if request.target == atoms.TARGETS {
+                let mut targets = vec![
+                    atoms.TARGETS,
+                    atoms.UTF8_STRING,
+                    atoms.TEXT_PLAIN,
+                    atoms.TEXT,
+                ];
+                if self.secret {
+                    targets.push(atoms.SECRET_HINT);
+                }
                 self.conn.change_property32(
                     PropMode::REPLACE,
                     request.requestor,
                     property,
                     AtomEnum::ATOM,
-                    &[
-                        atoms.TARGETS,
-                        atoms.UTF8_STRING,
-                        atoms.TEXT_PLAIN,
-                        atoms.TEXT,
-                    ],
+                    &targets,
+                )?;
+                answered = true;
+            } else if self.secret && request.target == atoms.SECRET_HINT {
+                self.conn.change_property8(
+                    PropMode::REPLACE,
+                    request.requestor,
+                    property,
+                    atoms.SECRET_HINT,
+                    b"secret",
                 )?;
                 answered = true;
             } else if [atoms.UTF8_STRING, atoms.TEXT_PLAIN, atoms.TEXT].contains(&request.target) {
@@ -1004,10 +1021,12 @@ impl App {
                     }
                 }
                 Effect::Open(target) => system::open(&target),
-                Effect::Copy(text) => self.set_clipboard(text)?,
+                Effect::Copy(text) => self.set_clipboard(text, false)?,
+                Effect::CopySecret(text) => self.set_clipboard(text, true)?,
                 Effect::Run { command, admin } => system::run_command(&command, admin),
                 Effect::Reveal(path) => system::reveal(&path),
                 Effect::Power(action) => system::power(action),
+                Effect::Media(action) => system::media(action),
                 Effect::Kill(pid) => system::kill(pid),
                 Effect::RequestPaste => {
                     self.ask_clipboard(self.atoms.UTF8_STRING, self.atoms._SANLY_PASTE)?
@@ -1041,6 +1060,7 @@ impl App {
     fn handle(&mut self, event: Event, inbox: &Receiver<Message>) -> Result<(), Box<dyn Error>> {
         match event {
             Event::Expose(_) => self.dirty = true,
+            Event::KeyRelease(e) => self.released = (e.detail, e.time),
             Event::KeyPress(e) => {
                 self.time = e.time;
                 let state = u16::from(e.state);
@@ -1053,6 +1073,12 @@ impl App {
                 }
                 let (key, character) = self.keymap.press(e.detail, state);
                 let mods = keyboard::mods(state);
+                // A key held down is let go and pressed again at one moment.
+                let (code, at) = self.released;
+                let held = code == e.detail && e.time.wrapping_sub(at) < 20;
+                if held && key.is_some_and(|key| key.opens(mods)) {
+                    return Ok(());
+                }
                 let was_capturing = self.launcher.capturing();
                 if let Some(key) = key {
                     let effects = self.launcher.key(key, mods);
